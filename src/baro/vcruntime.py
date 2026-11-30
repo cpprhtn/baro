@@ -43,10 +43,10 @@ def _v(t) -> str:
     return ".".join(map(str, t))
 
 
-def bundle_vc_runtime(bundle: Path, missing: dict) -> dict:
+def bundle_vc_runtime(bundle: Path, missing: dict, sys32: Path | None = None) -> dict:
     """missing: depscan의 vc_runtime_missing({dll: {...}}). 넣은 파일과 버전을 돌려준다."""
     rt = bundle / "runtime"
-    sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    sys32 = sys32 or Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     wanted = set(CORE) | {d for d in missing if not d.endswith("d.dll")}    # mfc140u.dll 등 개별 의존 포함
     absent_required = sorted(d for d in missing if not (sys32 / d).exists())
     if absent_required:
@@ -55,9 +55,10 @@ def bundle_vc_runtime(bundle: Path, missing: dict) -> dict:
                              '대상 PC 설치에 맡기려면 [tool.baro] vc_runtime = "system".')
     copy = sorted(d for d in wanted if (sys32 / d).exists())
 
-    sys_ver = file_version(sys32 / "msvcp140.dll") if (sys32 / "msvcp140.dll").exists() else None
+    # 교체 여부는 vcruntime끼리 비교한다. 최종 vcruntime보다 새 msvcp는 아래에서 거부한다.
     rt_ver = file_version(rt / "vcruntime140.dll")
-    replace_vcruntime = bool(sys_ver and sys_ver > rt_ver)
+    sys_vcrt = file_version(sys32 / "vcruntime140.dll") if (sys32 / "vcruntime140.dll").exists() else None
+    replace_vcruntime = bool(sys_vcrt and sys_vcrt > rt_ver)
     if replace_vcruntime:
         copy += [d for d in VCRUNTIME if (sys32 / d).exists()]
 
@@ -68,7 +69,7 @@ def bundle_vc_runtime(bundle: Path, missing: dict) -> dict:
                         detail="\n".join(f"{k}: {v}" for k, v in bad.items()),
                         hint="VC++ 재배포 패키지를 다시 설치하세요. 의도한 것이면 vc_runtime = \"system\".")
 
-    final_vcrt = sys_ver if replace_vcruntime else rt_ver
+    final_vcrt = sys_vcrt if replace_vcruntime else rt_ver
     out = []
     for d in copy:
         v = file_version(sys32 / d)
