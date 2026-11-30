@@ -67,6 +67,24 @@ def cmd_verify(args) -> int:
     return code
 
 
+def cmd_pack(args) -> int:
+    from .pack import pack
+    r = pack(Path(args.bundle), Path(args.out) if args.out else None, Path(args.pubkey) if args.pubkey else None)
+    _out(args, r, [f"패키지: {r['package']}", f"  {r['app_id']} {r['version']}, 파일 {r['files']}개, {r['size_mb']}MB",
+                   f"  sha256 {r['sha256']}"])
+    return 0
+
+
+def cmd_apply_kit(args) -> int:
+    from .applykit import make_kit
+    r = make_kit(Path(args.pubkey), Path(args.out), cert_thumbprint=args.cert_thumbprint,
+                 timestamp_url=args.timestamp_url)
+    _out(args, r, [f"apply 키트: {r['kit']}", f"  파일: {', '.join(r['files'])}",
+                   f"  공개키 sha256: {r['pubkey_sha256']}", f"  스크립트 서명: {r['script_signature']}",
+                   "  이 폴더를 장비의 신뢰할 수 있는 위치에 한 번 복사하세요. 사용법은 README.txt."])
+    return 0
+
+
 def cmd_keygen(args) -> int:
     r = signing.keygen(Path(args.out), args.name)
     _out(args, r, [f"개인키: {r['private_key']}  ← 사람이 보관(하드웨어 토큰 권장). 저장소·AI 도구에 넣지 마세요.",
@@ -97,12 +115,25 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--pubkey", help="공개키 PEM. 주면 manifest.sig도 검증")
     v.set_defaults(func=cmd_verify)
 
+    pk = sub.add_parser("pack", help="서명된 번들 → 업데이트 패키지(zip)")
+    pk.add_argument("bundle")
+    pk.add_argument("--out", help="출력 폴더(기본: 번들 옆)")
+    pk.add_argument("--pubkey", help="공개키 PEM. 주면 서명이 맞는지 먼저 확인")
+    pk.set_defaults(func=cmd_pack)
+
+    ak = sub.add_parser("apply-kit", help="장비에 한 번 설치할 apply 키트(스크립트 + 공개키) 생성")
+    ak.add_argument("--pubkey", required=True, help="장비가 믿을 공개키 PEM(baro keygen의 .pub.pem)")
+    ak.add_argument("--out", required=True, help="출력 폴더(비어 있어야 함)")
+    ak.add_argument("--cert-thumbprint", help="apply 스크립트에 Authenticode 서명할 코드 서명 인증서 지문")
+    ak.add_argument("--timestamp-url", help="Authenticode 타임스탬프 서버 URL")
+    ak.set_defaults(func=cmd_apply_kit)
+
     k = sub.add_parser("keygen", help="릴리스 서명 키 쌍 생성(ECDSA P-256)")
     k.add_argument("--out", default=".")
     k.add_argument("--name", default="baro-release")
     k.set_defaults(func=cmd_keygen)
 
-    for p in (b, v, k):
+    for p in (b, v, pk, ak, k):
         p.add_argument("--json", action="store_true", help="기계가 읽는 JSON 출력")
     args = ap.parse_args(argv)
     try:

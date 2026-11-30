@@ -35,6 +35,8 @@ def build_manifest(cfg: BaroConfig, bundle: Path, *, runtime_info: dict, uv_lock
         "version": cfg.version,
         "profile": cfg.profile,
         "entrypoint": {"entry": cfg.entry, "launcher": "launch.cmd"},
+        "health": cfg.health_spec,
+        "data_schema": cfg.data_schema,
         "python": {"version": cfg.python, "source": "python.org embeddable",
                    "zip_sha256": runtime_info["zip_sha256"]},
         "build": {"baro_version": __version__, "uv_lock_sha256": uv_lock_sha256,

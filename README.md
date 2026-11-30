@@ -1,10 +1,10 @@
 # baro
 
-**폐쇄망·내부망 Windows PC에 Python 앱을 폴더 하나로 넣기 위한 빌드 도구.**
+**폐쇄망·내부망 Windows PC에 Python 앱을 폴더 하나로 넣고, 서명된 패키지로 업데이트·롤백하는 도구.**
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.1 (pre-alpha).** 빌드 쪽 골격만 있습니다. API와 출력 형식은 바뀔 수 있습니다. Windows 10/11 x64 빌드 PC가 필요합니다.
+> **상태: v0.1.1 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -26,14 +26,30 @@ profile = "gui"               # gui | service | job (자동 감지하지 않음)
 # app_id = "vision-hmi"       # 기본값: [project].name
 # prune_tests = true          # 패키지 내부 tests 폴더 제거
 # exclude = ["PySide6/qml/*"] # site-packages 기준 glob으로 제외
+# health = "my_app.health:check"  # 장비 적용 전 헬스체크(None·True·0 반환 시 통과). 기본: 진입 모듈 import, "none"이면 생략
+# data_schema = 1             # 데이터 형식이 바뀌면 올린다(낮아지는 롤백은 장비에서 막힘)
 ```
 
+`[project] version`은 `1.2.3`처럼 숫자와 점만 씁니다. 장비에서 버전 순서를 비교하기 때문입니다.
+
+빌드 PC:
+
 ```powershell
+baro keygen --out C:\keys                                   # 릴리스 서명 키 (개인키는 사람이 보관)
+baro apply-kit --pubkey C:\keys\baro-release.pub.pem --out C:\baro-kit   # 장비용 키트 (한 번)
+
 uv lock
-baro keygen --out C:\keys                                  # 릴리스 서명 키 (개인키는 사람이 보관)
-baro build . --sign-key C:\keys\baro-release.key.pem
-baro verify dist\baro\my-app-1.0.0 --pubkey C:\keys\baro-release.pub.pem
-dist\baro\my-app-1.0.0\launch.cmd                          # 현장 PC에서 실행
+baro build . --sign-key C:\keys\baro-release.key.pem         # 번들 + 서명
+baro pack dist\baro\my-app-1.0.0                             # 업데이트 패키지 my-app-1.0.0.zip
+```
+
+현장 PC (키트는 한 번 들여놓고, 이후에는 zip만 반입):
+
+```powershell
+C:\baro-kit\baro-apply.cmd install  -Root C:\apps\my-app -Package E:\my-app-1.0.0.zip
+C:\apps\my-app\launch.cmd
+C:\baro-kit\baro-apply.cmd apply    -Root C:\apps\my-app -Package E:\my-app-1.1.0.zip
+C:\baro-kit\baro-apply.cmd rollback -Root C:\apps\my-app
 ```
 
 예제는 [`examples/vision-hmi`](https://github.com/cpprhtn/baro/tree/main/examples/vision-hmi)에 있습니다(numpy + OpenCV + PySide6).
@@ -57,18 +73,19 @@ dist\baro\my-app-1.0.0\launch.cmd                          # 현장 PC에서 실
 ## 출력
 
 ```
-dist/baro/<app_id>-<version>/         번들 — 이 폴더만 현장 PC로 반입
+dist/baro/<app_id>-<version>/         번들 — baro pack의 입력 (폴더째 복사해 바로 실행해도 됨)
   runtime/                            python.org embeddable (서명 검증됨)
   site-packages/                      잠긴 의존성 + 프로젝트
   app/__baro_main__.py                생성된 진입점 (캐시 경로를 번들 밖 data/로 돌림)
   launch.cmd                          실행 (gui 프로파일은 pythonw)
   manifest.json, manifest.sig         파일 해시와 서명
+dist/baro/<app_id>-<version>.zip      업데이트 패키지 (baro pack) — 현장으로 반입하는 것은 이것
 dist/baro/<app_id>-<version>.baro/    부속물 — 반입 대상 아님
   build-report.json                   단계별 결과, DLL 의존, 경고
   allowlist/pe_files.csv, summary.txt 허용 목록 제출용
 ```
 
-모든 명령은 `--json`을 지원합니다. 종료 코드는 고정입니다.
+`baro` 명령은 모두 `--json`을 지원합니다. 종료 코드는 고정입니다.
 
 | 코드 | 의미 | 코드 | 의미 |
 | --- | --- | --- | --- |
@@ -77,6 +94,38 @@ dist/baro/<app_id>-<version>.baro/    부속물 — 반입 대상 아님
 | 3 | `uv.lock` 없음·오래됨 | 10 | 무결성 불일치 |
 | 4 | 런타임 다운로드·서명 | 11 | 서명 검증 실패 |
 | 5 | 의존성 설치 | 20 | 입출력 |
+
+## 장비 쪽: `baro-apply`
+
+`baro apply-kit`이 만드는 키트(`baro-apply.ps1`, `baro-apply.cmd`, 이 장비가 믿을 공개키 `baro-pubkey.b64`)를 현장 PC에 **한 번** 들여놓습니다. 키트는 업데이트 패키지에 넣지 않습니다. 패키지가 자기 검증기를 바꿀 수 있으면 서명이 의미가 없기 때문입니다. 스크립트는 PowerShell 5.1 약 500줄이라 보안팀이 직접 읽고 승인할 수 있습니다.
+
+| 명령 | 하는 일 |
+| --- | --- |
+| `install` | 첫 설치. 앱 루트, `launch.cmd`, `data\`, `logs\`를 만든다 |
+| `apply` | 서명 → zip 항목 → 파일 해시 → 버전·앱 ID·데이터 스키마 → **새 버전 폴더에서 헬스체크** → 포인터 전환. 헬스체크가 실패하면 적용하지 않는다 |
+| `rollback [-Version]` | 장비에 남아 있는 이전 버전으로. 대상의 서명·해시를 다시 검사하고, 데이터 스키마가 낮아지면 `-Force` 없이는 거부 |
+| `recover` | 전환 중 끊긴 상태 복구(`launch.cmd`가 실행 전에 자동으로 호출) |
+| `status`, `verify` | 현재 상태 / 현재 버전의 서명·파일 해시 검사 |
+
+앱 루트 구조:
+
+```
+C:\apps\my-app\
+  releases\1.0.0\  releases\1.1.0\   버전별 번들 (최근 3개 보관, -Keep으로 조정)
+  current.txt                        현재 버전 포인터 (flush 후 ReplaceFile로 원자적 교체)
+  launch.cmd                         현재 버전 실행
+  baro\                              키트 사본 (launch.cmd의 복구용)
+  data\  logs\baro-apply.log         업데이트해도 유지 / 누가·언제·무엇을 했는지 JSON 줄 기록
+```
+
+- 같은 앱 루트에 두 작업이 동시에 돌면 뒤의 것은 거부합니다(30).
+- 적용 도중 프로세스가 죽거나 전원이 끊겨도, 다음 실행 때 이전 버전 또는 새 버전 중 하나의 온전한 상태로 돌아옵니다.
+- 실행 중인 앱은 이전 버전 폴더에서 계속 돕니다. 재시작하면 새 버전으로 바뀝니다.
+- 모든 명령에 `-Json`을 붙이면 UTF-8 JSON으로 결과를 냅니다.
+
+종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.
+
+**허용 목록(WDAC·AppLocker)·그룹 정책 환경**: PowerShell이 Constrained Language Mode면 스크립트가 바로 종료합니다(40). 실행 정책이 그룹 정책으로 `AllSigned`로 강제되면 `-ExecutionPolicy Bypass`가 통하지 않습니다. 두 경우 모두 `baro apply-kit --cert-thumbprint <코드 서명 인증서 지문>`으로 스크립트에 서명하고, 그 서명자를 허용 목록에서 허용해야 합니다.
 
 ## 설계 원칙 (요약)
 
@@ -89,7 +138,7 @@ dist/baro/<app_id>-<version>.baro/    부속물 — 반입 대상 아님
 ## 아직 안 되는 것
 
 - 서명된 런처 exe (지금은 `launch.cmd`)
-- 업데이트 패키지 생성과 장비 쪽 적용(apply)·롤백
+- 차분 업데이트 패키지 (지금은 전체 패키지)
 - 허용 목록 제품별 import 형식 (AhnLab EPS, TXOne, WDAC 등)
 - 서비스 프로파일 등록, Windows 외 빌드 호스트
 

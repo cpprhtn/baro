@@ -28,11 +28,19 @@ def keygen(out_dir: Path, name: str = "baro-release") -> dict:
     pub = key.public_key()
     pub_pem = out_dir / f"{name}.pub.pem"
     pub_pem.write_bytes(pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    pub_blob = out_dir / f"{name}.pub.eccblob.b64"
+    pub_blob.write_text(cng_blob_from_pem(pub_pem), encoding="ascii")
+    return {"private_key": str(priv_path), "public_pem": str(pub_pem), "public_cng_blob": str(pub_blob)}
+
+
+def cng_blob_from_pem(pub_pem: Path) -> str:
+    """공개키 PEM → PowerShell(CngKey.Import)용 BCRYPT_ECCKEY_BLOB base64."""
+    pub = serialization.load_pem_public_key(pub_pem.read_bytes())
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or pub.curve.name != "secp256r1":
+        raise BaroError("signature", "공개키는 ECDSA P-256이어야 합니다.", hint="`baro keygen`이 만든 .pub.pem을 쓰세요.")
     n = pub.public_numbers()
     blob = b"ECS1" + (32).to_bytes(4, "little") + n.x.to_bytes(32, "big") + n.y.to_bytes(32, "big")
-    pub_blob = out_dir / f"{name}.pub.eccblob.b64"
-    pub_blob.write_text(base64.b64encode(blob).decode("ascii"), encoding="ascii")
-    return {"private_key": str(priv_path), "public_pem": str(pub_pem), "public_cng_blob": str(pub_blob)}
+    return base64.b64encode(blob).decode("ascii")
 
 
 def _load_private(path: Path) -> ec.EllipticCurvePrivateKey:
