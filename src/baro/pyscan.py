@@ -1,7 +1,7 @@
 """번들 안 Python 쪽 검사: site-packages의 .pth 처리, 앱 코드가 쓰는 표준 모듈 중 런타임에 없는 것.
 
 .pth: 번들 런타임은 ._pth에 'import site'를 넣지 않는다. 넣으면 격리 모드인데도 사용자 site
-(%APPDATA%\\Python\\PythonXY\\site-packages)가 켜져 그 안의 .pth 코드까지 실행된다(E11에서 확인).
+(%APPDATA%\\Python\\PythonXY\\site-packages)가 켜져 그 안의 .pth 코드까지 실행된다(실측).
 대신 .pth를 직접 처리한다.
   - 경로 줄 → 빌드 시 ._pth에 옮겨 적는다(모든 인터프리터 시작에 적용, 하위 프로세스 포함).
   - import 줄 → baro 진입점이 site.addsitedir(<번들 site-packages>)로 실행한다

@@ -109,6 +109,25 @@ function Invoke-WithRetry([scriptblock]$Block, [int]$Tries = 40) {
     }
 }
 
+# 폴더 이동·삭제용. 압축을 푼 직후에는 백신이 새 파일(특히 exe·dll)을 검사하느라 잡고 있어
+# 몇 초~수십 초 동안 액세스 거부가 난다(pywin32 번들에서 2초 재시도로는 실패한 적이 있다).
+function Invoke-WithBackoff([scriptblock]$Block, [string]$What, [int]$MaxSeconds = 60) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $delay = 100
+    for ($i = 1; ; $i++) {
+        try {
+            $r = & $Block
+            if ($i -gt 1) { Add-Warning "$What 재시도 $($i - 1)회, $([math]::Round($sw.Elapsed.TotalSeconds, 1))초 대기(백신 검사로 보임)" }
+            return $r
+        }
+        catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if ($sw.Elapsed.TotalSeconds -ge $MaxSeconds) { throw }
+            Start-Sleep -Milliseconds $delay
+            $delay = [math]::Min($delay * 2, 2000)
+        }
+    }
+}
+
 function Write-FileDurable([string]$Path, [byte[]]$Bytes) {
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
@@ -353,11 +372,11 @@ function Invoke-HealthCheck([string]$Dir, $Manifest) {
 function Install-Staging([string]$Staging, [string]$Ver) {
     $final = Join-Path $Releases $Ver
     if (Test-Path -LiteralPath $final) {
-        try { Invoke-WithRetry { Remove-Item -LiteralPath $final -Recurse -Force } | Out-Null }
+        try { Invoke-WithBackoff { Remove-Item -LiteralPath $final -Recurse -Force -ErrorAction Stop } "기존 $Ver 폴더 삭제" | Out-Null }
         catch { Complete-Action 20 "기존 $Ver 폴더를 지울 수 없습니다(실행 중인 프로세스가 사용 중일 수 있음): $final" }
     }
-    try { Invoke-WithRetry { [IO.Directory]::Move($Staging, $final) } | Out-Null }
-    catch { Complete-Action 20 "스테이징 폴더 이름을 바꿀 수 없습니다(백신 검사 중일 수 있음): $($_.Exception.Message)" }
+    try { Invoke-WithBackoff { [IO.Directory]::Move($Staging, $final) } "스테이징 폴더 이름 바꾸기" | Out-Null }
+    catch { Complete-Action 20 "스테이징 폴더 이름을 60초 동안 바꾸지 못했습니다(백신 검사 중일 수 있음). 잠시 뒤 다시 실행하세요: $($_.Exception.Message)" }
     return $final
 }
 

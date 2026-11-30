@@ -1,7 +1,7 @@
 """VC++ app-local 번들 규칙과 설정 검증.
 
 빌드 PC의 System32에 기대지 않도록 가짜 System32·버전·서명으로 시험한다
-(CI 러너마다 VC++ 구성이 다르다). 실제 DLL로 한 검증은 E12 기록 참고.
+(CI 러너마다 VC++ 구성이 다르다). 실제 DLL 검증은 torch·TensorFlow 번들로 따로 했다.
 """
 from pathlib import Path
 

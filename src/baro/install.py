@@ -51,7 +51,7 @@ def install(cfg: BaroConfig, site_packages: Path, python_exe: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix="baro-build-") as td:
         td = Path(td)
         # pylock.toml: 휠마다 정확한 URL·해시가 들어 있어 별도 인덱스(예: PyTorch CUDA)도 그대로 설치된다.
-        # requirements.txt로 내보내면 인덱스 정보가 빠져 torch==x+cu132 같은 패키지를 못 찾는다(E12).
+        # requirements.txt로 내보내면 인덱스 정보가 빠져 torch==x+cu132 같은 패키지를 못 찾는다.
         lock = td / "pylock.toml"
         run([uv, "export", "--project", cfg.project_dir, "--frozen", "--no-dev", "--no-emit-project",
              "--format", "pylock.toml", "-o", lock], kind="install", what="잠긴 의존성 내보내기", env=env)
