@@ -43,7 +43,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.1.1'
+$ScriptVersion = '0.1.2'
 if ($Json) {
     # 기계가 읽는 출력은 UTF-8로 고정(PowerShell 5.1 기본은 콘솔 코드 페이지, 예: CP949)
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false

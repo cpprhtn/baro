@@ -17,6 +17,16 @@ from .util import is_pe, sha256_file
 
 EMBED_URL = "https://www.python.org/ftp/python/{v}/python-{v}-embed-amd64.zip"
 TRUSTED_RUNTIME_SIGNERS = {"Python Software Foundation", "Microsoft Windows", "Microsoft Corporation"}
+# 3.13.x embeddable의 vcruntime140*.dll은 이 Microsoft 인증서로 서명돼 있다(E12). 이 인증서는 제3자 구성요소에도
+# 쓰이므로 VC++ 런타임 파일 이름에만 허용한다.
+VC_RUNTIME_EXTRA_SIGNERS = {"Microsoft Windows Software Compatibility Publisher"}
+
+
+def _trusted(name: str, signer: str) -> bool:
+    if signer in TRUSTED_RUNTIME_SIGNERS:
+        return True
+    n = name.lower()
+    return signer in VC_RUNTIME_EXTRA_SIGNERS and n.startswith(("vcruntime140", "msvcp140")) and n.endswith(".dll")
 
 
 def cache_dir() -> Path:
@@ -49,6 +59,17 @@ def fetch_embed(version: str, local_zip: Path | None = None) -> Path:
     return dst
 
 
+def write_pth(runtime_dir: Path, python_tag: str, extra_site_paths: list[str] = ()) -> None:
+    """sys.path를 명시적으로 고정한다.
+
+    'import site'는 넣지 않는다: 넣으면 격리 모드인데도 사용자 site(%APPDATA%\\Python\\...)가 켜지고
+    그 안의 .pth 코드가 실행된다. 의존성 .pth의 경로 줄은 extra_site_paths(site-packages 기준)로 받는다.
+    """
+    lines = [f"python{python_tag}.zip", ".", "..\\site-packages", "..\\app"]
+    lines += ["..\\site-packages\\" + p.replace("/", "\\") for p in extra_site_paths]
+    (runtime_dir / f"python{python_tag}._pth").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def install_runtime(embed_zip: Path, runtime_dir: Path, python_tag: str, *, allow_unsigned: bool = False) -> dict:
     with zipfile.ZipFile(embed_zip) as z:
         z.extractall(runtime_dir)
@@ -56,13 +77,12 @@ def install_runtime(embed_zip: Path, runtime_dir: Path, python_tag: str, *, allo
     if not pth.exists():
         raise BaroError("runtime", f"embeddable 런타임에 {pth.name}이 없습니다.",
                         hint="[tool.baro] python 버전과 런타임 zip 버전이 같은지 확인하세요.")
-    # sys.path를 명시적으로 고정. 'import site'는 넣지 않는다(.pth 처리·사용자 site 없음).
-    pth.write_text(f"python{python_tag}.zip\n.\n..\\site-packages\n..\\app\n", encoding="utf-8")
+    write_pth(runtime_dir, python_tag)
 
     pes = [p for p in runtime_dir.rglob("*") if p.is_file() and is_pe(p)]
     sigs = authenticode.check(pes)
     bad = {str(p.relative_to(runtime_dir)): f"{s.status} {s.signer}".strip()
-           for p, s in sigs.items() if not (s.valid and s.signer in TRUSTED_RUNTIME_SIGNERS)}
+           for p, s in sigs.items() if not (s.valid and _trusted(p.name, s.signer))}
     if bad and not allow_unsigned:
         raise BaroError("runtime", f"런타임 바이너리 {len(bad)}개의 서명이 신뢰 목록과 다릅니다.",
                         hint="python.org 공식 embeddable zip을 쓰세요. 의도한 것이면 --allow-unsigned-runtime.",

@@ -4,7 +4,7 @@
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.1.1 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
+> **상태: v0.1.2 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -28,6 +28,7 @@ profile = "gui"               # gui | service | job (자동 감지하지 않음)
 # exclude = ["PySide6/qml/*"] # site-packages 기준 glob으로 제외
 # health = "my_app.health:check"  # 장비 적용 전 헬스체크(None·True·0 반환 시 통과). 기본: 진입 모듈 import, "none"이면 생략
 # data_schema = 1             # 데이터 형식이 바뀌면 올린다(낮아지는 롤백은 장비에서 막힘)
+# vc_runtime = "bundle"       # 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 런타임을 번들에 넣음. "system"이면 대상 PC 설치에 맡김
 ```
 
 `[project] version`은 `1.2.3`처럼 숫자와 점만 씁니다. 장비에서 버전 순서를 비교하기 때문입니다.
@@ -61,12 +62,14 @@ C:\baro-kit\baro-apply.cmd rollback -Root C:\apps\my-app
 | 단계 | 내용 | 막는 문제 |
 | --- | --- | --- |
 | 서명된 런타임 | python.org Windows embeddable을 받아 모든 PE의 Authenticode 서명(PSF·Microsoft)을 검증 | 미서명 인터프리터는 허용 목록 게시자 규칙을 못 씀 |
-| 잠긴 의존성 | `uv.lock`에서 해시 포함으로 내보내 휠만 `--require-hashes`로 설치. 프로젝트는 wheel로 설치 | 빌드마다 다른 패키지, 변조된 휠 |
-| 격리 | `._pth`로 `sys.path` 고정 | `PYTHONPATH`·`PYTHONHOME`·작업 폴더를 통한 오염 |
+| 잠긴 의존성 | `uv.lock`을 `pylock.toml`(휠별 정확한 URL·해시)로 내보내 휠만 설치. PyTorch CUDA처럼 별도 인덱스 패키지도 그대로. 프로젝트는 wheel로 설치 | 빌드마다 다른 패키지, 변조된 휠 |
+| 격리 | `._pth`로 `sys.path` 고정. `import site`는 켜지 않고 의존성의 `.pth`는 baro가 직접 처리(경로 줄은 `._pth`로, import 줄은 진입점에서) | `PYTHONPATH`·`PYTHONHOME`·작업 폴더·사용자 site(`%APPDATA%\Python`)를 통한 오염. pywin32처럼 `.pth`에 기대는 패키지 |
 | 정리 | `site-packages/bin`(entry-point exe)과 패키지 내부 `tests` 제거 | 옮기면 깨지는 exe, 불필요한 허용 목록 항목 |
 | 불변 번들 | `.pyc`를 unchecked-hash로, 빌드 경로를 지워 컴파일 | 반입 중 mtime이 바뀌면 번들에 다시 써서 무결성 검증이 깨짐 |
 | 번들 밖 DLL 검사 | 모든 PE의 import를 분석해 VC++ 런타임 누락·드라이버 의존·미해결 DLL 보고 | "개발 PC에선 되는데 현장에선 DLL이 없음" |
-| 스모크 테스트 | 번들의 python으로 진입 모듈을 import하고, 그 사이 번들에 쓰기가 생기는지 감지 | 빌드는 됐는데 실행이 안 되는 번들 |
+| VC++ 런타임 app-local | torch·TensorFlow처럼 VC++를 시스템에서 찾는 패키지가 있으면 빌드 PC의 VC++ 세트(Microsoft 서명 확인)를 한 버전으로 맞춰 `runtime\`에 넣음 | VC++ 재배포가 없는 현장 PC에서 `import torch` 실패 |
+| 경로 길이 | 가장 긴 파일 경로로 장비 앱 루트 경로 한도를 계산해 100자 미만이면 경고 | 장비에서 MAX_PATH(259자)에 걸려 설치 거부 |
+| 스모크 테스트 | 번들의 python으로 진입 모듈을 import하고, 그 사이 번들에 쓰기가 생기는지 감지. 앱 코드가 embeddable에 없는 표준 모듈(tkinter 등)을 쓰면 경고 | 빌드는 됐는데 실행이 안 되는 번들 |
 | 매니페스트·서명 | 파일별 sha256 + ECDSA P-256 서명(Windows CNG로 검증 가능한 P1363 형식) | 반입 경로(USB·공유 폴더)에서의 변조 |
 | 허용 목록 목록 | PE마다 sha256·서명자를 적고 "게시자 규칙 가능 / 해시 규칙 필요"로 분류 | 보안팀 승인 자료를 손으로 만드는 일 |
 
@@ -134,6 +137,13 @@ C:\apps\my-app\
 - **기본으로 네트워크 접속 없음.** 런타임·패키지 다운로드는 빌드 PC에서만 합니다.
 - **표준 그대로.** `pyproject.toml`과 `uv.lock`을 씁니다. 새 설정 언어는 없습니다.
 - **릴리스 서명 키는 사람이 보관합니다.** 빌드·검증은 자동화해도, 출고 서명은 사람이 합니다.
+
+## 알아 둘 제약
+
+- **휠만 설치합니다.** 소스(sdist)만 있는 패키지가 `uv.lock`에 있으면 빌드 시작 시점에 목록을 보여 주고 멈춥니다.
+- **GPU 드라이버는 대상 PC 전제조건입니다.** CUDA 라이브러리(cuDNN·cuBLAS 등)는 휠과 함께 번들에 들어가지만, `nvcuda.dll`은 NVIDIA 드라이버 구성요소라 넣지 않습니다. 쓰는 CUDA 버전을 지원하는 드라이버가 필요합니다.
+- **tkinter가 없습니다.** python.org embeddable 런타임에는 tkinter·venv·ensurepip·idlelib가 들어 있지 않습니다. GUI는 PySide6처럼 휠로 설치되는 툴킷을 쓰세요.
+- **`.pth`의 import 줄**(예: pywin32의 `import pywin32_bootstrap`)은 baro 진입점과 multiprocessing 자식에서 실행됩니다. 앱이 `sys.executable`로 직접 띄우는 하위 프로세스에서는 실행되지 않으므로, pywin32라면 거기서 `pywintypes`를 먼저 import하세요. 빌드 경고로 알려 줍니다.
 
 ## 아직 안 되는 것
 

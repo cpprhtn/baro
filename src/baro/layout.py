@@ -38,6 +38,9 @@ for _key, _sub in (("MPLCONFIGDIR", "matplotlib"), ("TORCH_HOME", "torch"),
 os.environ.setdefault("BARO_BUNDLE", str(BUNDLE))
 os.environ.setdefault("BARO_DATA_DIR", str(DATA))
 sys.dont_write_bytecode = True
+# 번들 site-packages의 .pth(import 줄 포함)를 표준 방식으로 처리. 사용자 site는 처리하지 않는다.
+import site  # noqa: E402
+site.addsitedir(str(BUNDLE / "site-packages"))
 
 {entry_code}
 '''

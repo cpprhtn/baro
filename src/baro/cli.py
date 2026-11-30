@@ -29,12 +29,21 @@ def cmd_build(args) -> int:
              f"  파일 {r['files']}개, {r['size_mb']}MB, {r['elapsed_sec']}초, 서명 {'있음' if r['signed'] else '없음(개발용)'}",
              f"  런타임 서명: {r['runtime']['signed_valid']}/{r['runtime']['pe_files']} 유효 {r['runtime']['signers']}",
              f"  정리: {r['pruned']}",
-             f"  번들 밖 DLL: {r['deps']['counts']}"]
+             f"  번들 밖 DLL: {r['deps']['counts']}",
+             f"  장비 앱 루트 경로 한도: {r['apply_root_max_len']}자 (가장 긴 파일 경로 {r['longest_path']}자)"]
+    if r.get("vc_runtime"):
+        vc = r["vc_runtime"]
+        human.append(f"  VC++ 런타임 app-local: {', '.join(c['file'] for c in vc['copied'])} ({vc['vcruntime_after']})"
+                     + (f", vcruntime {vc['vcruntime_before']} → {vc['vcruntime_after']} 교체" if vc["replaced_vcruntime"] else ""))
     if r["allowlist"]:
         a = r["allowlist"]
         human.append(f"  허용 목록: PE {a['pe_files']}개 = 게시자 규칙 {a['publisher_rule']} + 해시 규칙 {a['hash_rule']}  ({a['csv']})")
     for w in r["warnings"]:
-        human.append(f"  경고[{w['kind']}]: {w['message']}" + (f"\n      {w['detail']}" if w.get("detail") else ""))
+        human.append(f"  경고[{w['kind']}]: {w['message']}")
+        if w.get("detail"):
+            human.append("      " + str(w["detail"]).replace("\n", "\n      "))
+        if w.get("hint"):
+            human.append(f"      해결: {w['hint']}")
     human.append(f"  리포트: {Path(r['sidecar']) / 'build-report.json'}")
     _out(args, r, human)
     return 0

@@ -27,6 +27,7 @@ class BaroConfig:
     exclude: list[str] = field(default_factory=list)
     health: str = ""          # "" = 진입 모듈 import, "none" = 생략, "모듈:함수" = 호출(0/None/True면 통과)
     data_schema: int = 1      # 데이터 형식이 바뀌면 올린다. 낮아지는 롤백은 장비에서 막힌다
+    vc_runtime: str = "bundle"  # "bundle" = 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 세트를 runtime\에 넣음, "system" = 대상 PC 설치에 맡김
 
     @property
     def health_spec(self) -> dict:
@@ -101,7 +102,10 @@ def load_config(project_dir: Path) -> BaroConfig:
     data_schema = tool.get("data_schema", 1)
     if not isinstance(data_schema, int) or data_schema < 1:
         raise BaroError("config", f"[tool.baro] data_schema는 1 이상의 정수여야 합니다(받은 값: {data_schema!r}).")
+    vc_runtime = str(tool.get("vc_runtime", "bundle"))
+    if vc_runtime not in ("bundle", "system"):
+        raise BaroError("config", f'[tool.baro] vc_runtime은 "bundle" 또는 "system"이어야 합니다(받은 값: "{vc_runtime}").')
     return BaroConfig(project_dir=project_dir, name=name, version=str(version), app_id=app_id,
                       python=python, entry=entry, profile=profile,
                       prune_tests=bool(tool.get("prune_tests", True)), exclude=exclude,
-                      health=health, data_schema=data_schema)
+                      health=health, data_schema=data_schema, vc_runtime=vc_runtime)

@@ -6,12 +6,15 @@ import shutil
 import time
 from pathlib import Path
 
-from . import allowlist, depscan, install, layout, manifest, runtime, signing
+from . import allowlist, depscan, install, layout, manifest, pyscan, runtime, signing, vcruntime
 from .config import load_config
 from .errors import BaroError
 from .util import clean_env, decode, iter_files
 
 import subprocess
+
+APPLY_MAX_PATH = 259
+ROOT_BUDGET_WARN = 100
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
@@ -21,7 +24,7 @@ def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
 def _smoke(cfg, bundle: Path) -> dict:
     """진입 모듈을 import만 해 본다(창을 띄우거나 서비스를 시작하지 않음). 번들 자기 쓰기도 감지."""
     before = _snapshot(bundle)
-    code = f"import importlib; importlib.import_module({cfg.entry_module!r})"
+    code = pyscan.addsitedir_code() + f"import importlib; importlib.import_module({cfg.entry_module!r})"
     if cfg.entry_func:
         code += f"; getattr(importlib.import_module({cfg.entry_module!r}), {cfg.entry_func!r})"
     p = subprocess.run([str(bundle / "runtime" / "python.exe"), "-B", "-c", code],
@@ -73,6 +76,18 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
     step("의존성·프로젝트 설치")
 
     pruned = layout.prune(cfg, bundle / "site-packages")
+    pth = pyscan.scan_pth(bundle / "site-packages")
+    runtime.write_pth(bundle / "runtime", cfg.python_tag, pth["paths"])
+    # setuptools의 distutils-precedence.pth는 하위 프로세스에서 빠져도 영향이 없다 → 경고에서 제외
+    pth_imports = [i for i in pth["imports"] if "_distutils_hack" not in i["line"]]
+    if pth_imports:
+        warnings.append({"kind": "pth", "message": f".pth의 import 줄 {len(pth_imports)}개는 baro 진입점과 multiprocessing 자식에서만 실행됩니다. "
+                                                   "앱이 sys.executable로 직접 띄우는 하위 프로세스에서는 실행되지 않습니다.",
+                         "detail": "\n".join(f"{i['file']}: {i['line']}" for i in pth_imports),
+                         "hint": "pywin32라면 하위 프로세스 코드에서 win32api 등보다 pywintypes를 먼저 import하세요."})
+    if pth["rejected"]:
+        warnings.append({"kind": "pth", "message": f".pth 경로 줄 {len(pth['rejected'])}개를 무시했습니다(번들 밖이거나 없는 폴더).",
+                         "detail": "\n".join(f"{r['file']}: {r['line']} ({r['reason']})" for r in pth["rejected"])})
     layout.write_entry(cfg, bundle)
     comp = layout.compile_bytecode(bundle)
     if not comp["ok"]:
@@ -81,9 +96,17 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
     step("정리·진입점·컴파일")
 
     deps = depscan.scan(bundle)
+    vc = None
+    if deps["vc_runtime_missing"] and cfg.vc_runtime == "bundle":
+        vc = vcruntime.bundle_vc_runtime(bundle, deps["vc_runtime_missing"])
+        log(f"  VC++ 런타임 app-local: {len(vc['copied'])}개 "
+            + (f"(vcruntime {vc['vcruntime_before']} → {vc['vcruntime_after']} 교체)" if vc["replaced_vcruntime"] else ""))
+        deps = depscan.scan(bundle)
     if deps["vc_runtime_missing"]:
-        w = {"kind": "deps", "message": f"VC++ 런타임 {len(deps['vc_runtime_missing'])}종이 번들에 없습니다. 대상 PC에 VC++ 재배포가 필요합니다.",
-             "detail": ", ".join(deps["vc_runtime_missing"])}
+        w = {"kind": "deps", "message": f"VC++ 런타임 {len(deps['vc_runtime_missing'])}종이 번들에 없습니다. "
+                                        "아래 파일을 쓰는 기능은 VC++ 재배포가 없는 PC에서 실패합니다.",
+             "detail": "\n".join(f"{dll} ← {', '.join(v['sample'])}" + (f" 외 {v['importers'] - len(v['sample'])}개" if v["importers"] > len(v["sample"]) else "")
+                                 for dll, v in deps["vc_runtime_missing"].items())}
         if strict_deps:
             raise BaroError("deps", w["message"], hint="해당 DLL을 번들에 포함하거나 preflight 전제조건으로 문서화하세요.", detail=w["detail"])
         warnings.append(w)
@@ -96,6 +119,13 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
     if smoke["self_write_count"]:
         warnings.append({"kind": "self_write", "message": f"스모크 테스트 중 번들에 {smoke['self_write_count']}개 파일이 쓰였습니다(번들 불변 위반).",
                          "detail": "\n".join(smoke["self_writes"])})
+    gaps = pyscan.missing_stdlib(bundle, pyscan.imported_top_modules(
+        pyscan.project_files(bundle / "site-packages", inst["project_wheel"])))
+    if gaps:
+        warnings.append({"kind": "stdlib_missing",
+                         "message": f"앱 코드가 번들 런타임(python.org embeddable)에 없는 표준 모듈을 import합니다: {', '.join(gaps)}",
+                         "detail": "\n".join(f"{m} ← {', '.join(fs)}" for m, fs in gaps.items()),
+                         "hint": "embeddable에는 tkinter·venv·ensurepip·idlelib가 없습니다. GUI는 PySide6 등 휠로 설치되는 툴킷을 쓰세요."})
     step("스모크 테스트(import)")
 
     m = manifest.build_manifest(cfg, bundle, runtime_info=rt, uv_lock_sha256=lock_sha)
@@ -114,13 +144,24 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
         allow = allowlist.export(bundle, side / "allowlist")
         step("허용 목록 목록")
 
+    # 장비 apply는 <root>\releases\<ver>\<상대 경로>가 259자 이하여야 설치한다(MAX_PATH)
+    longest = max(m["files"], key=len)
+    root_budget = APPLY_MAX_PATH - len(longest) - len(f"\\releases\\{cfg.version}\\")
+    if root_budget < ROOT_BUDGET_WARN:
+        top = longest.split("/")[1] if longest.startswith("site-packages/") else longest.split("/")[0]
+        warnings.append({"kind": "path_length",
+                         "message": f"가장 긴 파일 경로가 {len(longest)}자라 장비의 앱 루트 경로는 {root_budget}자 이하여야 합니다.",
+                         "detail": longest,
+                         "hint": f'실행에 필요 없는 깊은 폴더(C 헤더 등)는 [tool.baro] exclude로 빼세요. 예: exclude = ["{top}/include/*"]'})
+
     size = sum(p.stat().st_size for p in iter_files(bundle))
     report = {
         "ok": True, "app_id": cfg.app_id, "version": cfg.version, "profile": cfg.profile,
         "bundle": str(bundle), "sidecar": str(side), "signed": signed,
         "files": len(m["files"]), "size_mb": round(size / 2**20, 1),
         "runtime": {k: rt[k] for k in ("pe_files", "signed_valid", "signers", "zip_sha256")},
-        "install": inst, "pruned": pruned, "compile_ok": comp["ok"], "deps": deps,
+        "install": inst, "pruned": pruned, "pth": pth, "stdlib_missing": gaps, "compile_ok": comp["ok"], "deps": deps,
+        "vc_runtime": vc, "longest_path": len(longest), "apply_root_max_len": root_budget,
         "smoke": smoke, "allowlist": allow, "warnings": warnings, "steps_sec": steps,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
