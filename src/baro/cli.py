@@ -1,0 +1,123 @@
+"""baro CLI. 모든 명령은 --json(기계용 출력)과 고정 종료 코드를 지원한다."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__, manifest, signing
+from .errors import EXIT_CODES, BaroError
+
+
+def _out(args, data: dict, human: list[str]) -> None:
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+    else:
+        print("\n".join(human))
+
+
+def cmd_build(args) -> int:
+    from .build import build
+    log = (lambda *_: None) if args.json else (lambda s: print(s, flush=True))
+    r = build(Path(args.project), out_dir=Path(args.out) if args.out else None,
+              python_zip=Path(args.python_zip) if args.python_zip else None,
+              sign_key=Path(args.sign_key) if args.sign_key else None,
+              allow_unsigned_runtime=args.allow_unsigned_runtime, strict_deps=args.strict_deps,
+              skip_allowlist=args.no_allowlist, log=log)
+    human = ["", f"완료: {r['bundle']}",
+             f"  파일 {r['files']}개, {r['size_mb']}MB, {r['elapsed_sec']}초, 서명 {'있음' if r['signed'] else '없음(개발용)'}",
+             f"  런타임 서명: {r['runtime']['signed_valid']}/{r['runtime']['pe_files']} 유효 {r['runtime']['signers']}",
+             f"  정리: {r['pruned']}",
+             f"  번들 밖 DLL: {r['deps']['counts']}"]
+    if r["allowlist"]:
+        a = r["allowlist"]
+        human.append(f"  허용 목록: PE {a['pe_files']}개 = 게시자 규칙 {a['publisher_rule']} + 해시 규칙 {a['hash_rule']}  ({a['csv']})")
+    for w in r["warnings"]:
+        human.append(f"  경고[{w['kind']}]: {w['message']}" + (f"\n      {w['detail']}" if w.get("detail") else ""))
+    human.append(f"  리포트: {Path(r['sidecar']) / 'build-report.json'}")
+    _out(args, r, human)
+    return 0
+
+
+def cmd_verify(args) -> int:
+    b = Path(args.bundle).resolve()
+    if not (b / "manifest.json").exists():
+        raise BaroError("verify", f"manifest.json이 없습니다: {b}")
+    r = manifest.verify_bundle(b)
+    code = 0 if r["ok"] else EXIT_CODES["verify"]
+    sig_path = b / "manifest.sig"
+    if args.pubkey:
+        if not sig_path.exists():
+            r["signature"] = "missing"
+            code = code or EXIT_CODES["signature"]
+        else:
+            ok = signing.verify((b / "manifest.json").read_bytes(), sig_path.read_text(encoding="ascii"), Path(args.pubkey))
+            r["signature"] = "valid" if ok else "invalid"
+            if not ok:
+                code = code or EXIT_CODES["signature"]
+    else:
+        r["signature"] = "not_checked" if sig_path.exists() else "unsigned"
+    r["exit_code"] = code
+    human = [f"verify {r['app_id']} {r['version']}: {'OK' if code == 0 else 'FAIL'} (파일 {r['files']}개, 서명 {r['signature']})"]
+    for k in ("missing", "changed", "extra"):
+        if r[k]:
+            human.append(f"  {k} {len(r[k])}: " + ", ".join(r[k][:10]) + (" ..." if len(r[k]) > 10 else ""))
+    _out(args, r, human)
+    return code
+
+
+def cmd_keygen(args) -> int:
+    r = signing.keygen(Path(args.out), args.name)
+    _out(args, r, [f"개인키: {r['private_key']}  ← 사람이 보관(하드웨어 토큰 권장). 저장소·AI 도구에 넣지 마세요.",
+                   f"공개키(PEM): {r['public_pem']}", f"공개키(CNG blob, PowerShell apply용): {r['public_cng_blob']}"])
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(prog="baro", description="폐쇄망·내부망 Windows PC용 Python 앱 번들 도구")
+    ap.add_argument("--version", action="version", version=f"baro {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("build", help="pyproject.toml + uv.lock → 폴더 번들")
+    b.add_argument("project", nargs="?", default=".")
+    b.add_argument("--out", help="출력 폴더(기본: <project>/dist/baro)")
+    b.add_argument("--python-zip", help="미리 받은 python.org embeddable zip(오프라인 빌드)")
+    b.add_argument("--sign-key", help="ECDSA P-256 개인키(PEM). 없으면 서명 없는 개발용 빌드")
+    b.add_argument("--allow-unsigned-runtime", action="store_true", help="런타임 서명 검증 실패를 무시")
+    b.add_argument("--strict-deps", action="store_true", help="VC++ 런타임 누락을 오류로 처리")
+    b.add_argument("--no-allowlist", action="store_true", help="허용 목록 목록 생성 생략")
+    b.set_defaults(func=cmd_build)
+
+    v = sub.add_parser("verify", help="번들이 매니페스트와 일치하는지(무결성·서명)")
+    v.add_argument("bundle")
+    v.add_argument("--pubkey", help="공개키 PEM. 주면 manifest.sig도 검증")
+    v.set_defaults(func=cmd_verify)
+
+    k = sub.add_parser("keygen", help="릴리스 서명 키 쌍 생성(ECDSA P-256)")
+    k.add_argument("--out", default=".")
+    k.add_argument("--name", default="baro-release")
+    k.set_defaults(func=cmd_keygen)
+
+    for p in (b, v, k):
+        p.add_argument("--json", action="store_true", help="기계가 읽는 JSON 출력")
+    args = ap.parse_args(argv)
+    try:
+        return args.func(args)
+    except BaroError as e:
+        if getattr(args, "json", False):
+            print(json.dumps(e.to_dict(), ensure_ascii=False, indent=1))
+        else:
+            print(f"오류[{e.kind}]: {e.message}", file=sys.stderr)
+            if e.hint:
+                print(f"  해결: {e.hint}", file=sys.stderr)
+            if e.detail:
+                print("  상세:\n    " + e.detail.strip().replace("\n", "\n    "), file=sys.stderr)
+        return e.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

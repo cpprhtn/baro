@@ -1,0 +1,19 @@
+[project]
+name = "vision-hmi"
+version = "1.0.0"
+description = "baro 예제: OpenCV로 이미지를 처리하고 Qt 창에 보여 주는 비전 HMI 스텁"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95",
+    "PySide6-Essentials==6.12.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.10,<0.11"]
+build-backend = "uv_build"
+
+[tool.baro]
+python = "3.14.10"
+entry = "vision_hmi.app:main"
+profile = "gui"
