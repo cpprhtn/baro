@@ -29,6 +29,16 @@ sys.dont_write_bytecode = True
 # 번들 site-packages의 .pth(import 줄 포함)를 표준 방식으로 처리. 사용자 site는 처리하지 않는다.
 site.addsitedir(str(BUNDLE / "site-packages"))
 
+# Qt 5(PyQt5·PySide2)는 설치 경로에 ASCII 밖 문자(한글 등)가 있으면 자기 위치를 '?'로 깨뜨려
+# 플랫폼 플러그인을 못 찾고 "no Qt platform plugin" 대화상자에서 멈춘다(Qt 5.15.2 실측).
+# 환경변수는 유니코드로 읽히므로 플러그인 폴더를 직접 알려 준다. 필요한 경우에만 설정한다.
+if not str(BUNDLE).isascii() and "QT_PLUGIN_PATH" not in os.environ:
+    for _rel in (("PyQt5", "Qt5", "plugins"), ("PyQt5", "Qt", "plugins"), ("PySide2", "plugins")):
+        _qp = BUNDLE.joinpath("site-packages", *_rel)
+        if _qp.is_dir():
+            os.environ["QT_PLUGIN_PATH"] = str(_qp)
+            break
+
 # ._pth 격리 모드라 PYTHONIOENCODING·PYTHONUNBUFFERED가 무시된다. 파이프·파일로 나갈 때
 # 코드 페이지(cp949)로 못 쓰는 문자에 앱이 죽지 않고, 로그가 줄 단위로 바로 나가게 한다.
 for _s in (sys.stdout, sys.stderr):

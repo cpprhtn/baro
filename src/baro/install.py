@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -44,6 +45,15 @@ def sdist_only_packages(lock: Path) -> list[str]:
                   if "registry" in p.get("source", {}) and not p.get("wheels"))
 
 
+_NO_WHEEL = re.compile(r"(?:Package|Distribution) `([^`]+)` can't be installed because "
+                       r"(?:it is marked as `--no-build` but has no binary distribution|it doesn't have a source distribution or wheel)")
+
+
+def no_wheel_packages(uv_output: str) -> list[str]:
+    """uv pip install 오류에서 '이 플랫폼용 휠이 없음'으로 실패한 패키지 이름."""
+    return sorted(set(_NO_WHEEL.findall(uv_output)))
+
+
 def install(cfg: BaroConfig, site_packages: Path, python_exe: Path) -> dict:
     uv = uv_exe()
     env = clean_env()
@@ -58,10 +68,20 @@ def install(cfg: BaroConfig, site_packages: Path, python_exe: Path) -> dict:
         import tomllib
         n_deps = len(tomllib.loads(lock.read_text(encoding="utf-8")).get("packages", []))
         if n_deps:
-            run([uv, "pip", "install", "--target", site_packages, "--python", python_exe,
-                 "--only-binary", ":all:", "--no-deps", "-r", lock],
-                kind="install", what="의존성 설치(휠 전용, 해시 검증)", env=env,
-                hint="휠 다운로드·해시 검증 실패입니다. 네트워크·사내 인덱스 접근과 uv.lock이 최신인지 확인하세요.")
+            try:
+                run([uv, "pip", "install", "--target", site_packages, "--python", python_exe,
+                     "--only-binary", ":all:", "--no-deps", "-r", lock],
+                    kind="install", what="의존성 설치(휠 전용, 해시 검증)", env=env,
+                    hint="휠 다운로드·해시 검증 실패입니다. 네트워크·사내 인덱스 접근과 uv.lock이 최신인지 확인하세요.")
+            except BaroError as e:
+                no_wheel = no_wheel_packages(e.detail or "")
+                if not no_wheel:
+                    raise
+                raise BaroError("install", f"잠긴 버전에 Windows x64·Python {cfg.python}용 휠이 없는 패키지: {', '.join(no_wheel)}",
+                                hint="uv.lock은 모든 OS에 같은 버전 하나를 고르므로, 최신 버전에 Windows 휠이 없으면 이렇게 됩니다"
+                                     "(예: PyQt5-Qt5는 5.15.2가 마지막 Windows 휠). pyproject.toml에 아래를 넣고 `uv lock`을 다시 하세요.\n"
+                                     "[tool.uv]\nrequired-environments = [\"sys_platform == 'win32' and platform_machine == 'AMD64'\"]",
+                                detail=e.detail) from e
         wheel_dir = td / "wheel"
         run([uv, "build", "--wheel", "--project", cfg.project_dir, "-o", wheel_dir],
             kind="install", what="프로젝트 wheel 빌드", env=env)

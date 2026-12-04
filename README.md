@@ -4,7 +4,7 @@
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.2.0 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업)가 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
+> **상태: v0.2.1 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업), GUI 툴킷(Qt·tkinter) 지원이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -29,6 +29,7 @@ profile = "gui"               # gui | service | job (자동 감지하지 않음)
 # health = "my_app.health:check"  # 장비 적용 전 헬스체크(None·True·0 반환 시 통과). 기본: 진입 모듈 import, "none"이면 생략
 # data_schema = 1             # 데이터 형식이 바뀌면 올린다(낮아지는 롤백은 장비에서 막힘)
 # vc_runtime = "bundle"       # 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 런타임을 번들에 넣음. "system"이면 대상 PC 설치에 맡김
+# tkinter = "auto"            # 앱이 tkinter를 쓰면 python.org 정식 배포본에서 넣음. true = 항상, false = 안 넣음
 # args = ["myapi.app:app", "--port", "8000"]  # entry 실행 인자 앞에 붙는 고정 인자
 ```
 
@@ -71,8 +72,9 @@ C:\baro-kit\baro-apply.cmd rollback -Root C:\apps\my-app
 | 불변 번들 | `.pyc`를 unchecked-hash로, 빌드 경로를 지워 컴파일 | 반입 중 mtime이 바뀌면 번들에 다시 써서 무결성 검증이 깨짐 |
 | 번들 밖 DLL 검사 | 모든 PE의 import를 분석해 VC++ 런타임 누락·드라이버 의존·미해결 DLL 보고 | "개발 PC에선 되는데 현장에선 DLL이 없음" |
 | VC++ 런타임 app-local | torch·TensorFlow처럼 VC++를 시스템에서 찾는 패키지가 있으면 빌드 PC의 VC++ 세트(Microsoft 서명 확인)를 한 버전으로 맞춰 `runtime\`에 넣음 | VC++ 재배포가 없는 현장 PC에서 `import torch` 실패 |
+| tkinter | 앱 코드가 tkinter를 import하거나 진입 모듈 import 중에 필요하면(customtkinter 등) 같은 버전의 python.org 정식 배포 zip에서 `_tkinter`·Tcl/Tk(PSF 서명 확인)만 `runtime\`에 넣음 | embeddable 런타임에는 tkinter가 없음 |
 | 경로 길이 | 가장 긴 파일 경로로 장비 앱 루트 경로 한도를 계산해 100자 미만이면 경고 | 장비에서 MAX_PATH(259자)에 걸려 설치 거부 |
-| 스모크 테스트 | 번들의 python으로 진입 모듈을 import하고, 그 사이 번들에 쓰기가 생기는지 감지. 앱 코드가 embeddable에 없는 표준 모듈(tkinter 등)을 쓰면 경고 | 빌드는 됐는데 실행이 안 되는 번들 |
+| 스모크 테스트 | 번들의 python으로 진입 모듈을 import하고, 그 사이 번들에 쓰기가 생기는지 감지. 앱 코드가 embeddable에 없는 표준 모듈(venv 등)을 쓰면 경고 | 빌드는 됐는데 실행이 안 되는 번들 |
 | 매니페스트·서명 | 파일별 sha256 + ECDSA P-256 서명(Windows CNG로 검증 가능한 P1363 형식) | 반입 경로(USB·공유 폴더)에서의 변조 |
 | 허용 목록 목록 | PE마다 sha256·서명자를 적고 "게시자 규칙 가능 / 해시 규칙 필요"로 분류 | 보안팀 승인 자료를 손으로 만드는 일 |
 
@@ -143,7 +145,7 @@ baro apply-kit --pubkey release.pub.pem --pubkey backup.pub.pem --out kit
 
 # 정기 교체: 새 키를 만들고, 지금 키로 "새 키 추가·옛 키 폐기" 문서에 서명
 baro keygen --name release-2027 --out keys
-baro trust --sign-key release.key.pem --add keyselease-2027.pub.pem --revoke release.pub.pem --out rotate-2027.trust.json
+baro trust --sign-key release.key.pem --add keys\release-2027.pub.pem --revoke release.pub.pem --out rotate-2027.trust.json
 
 # 장비에 적용: 따로 적용하거나, 새 키로 서명한 다음 업데이트에 넣어 한 번에
 baro-apply.cmd trust -Root C:pps\my-app -Package rotate-2027.trust.json
@@ -210,7 +212,16 @@ baro-apply.cmd schedule install -Root C:\apps\train -Daily 02:00           # 예
 
 - **휠만 설치합니다.** 소스(sdist)만 있는 패키지가 `uv.lock`에 있으면 빌드 시작 시점에 목록을 보여 주고 멈춥니다.
 - **GPU 드라이버는 대상 PC 전제조건입니다.** CUDA 라이브러리(cuDNN·cuBLAS 등)는 휠과 함께 번들에 들어가지만, `nvcuda.dll`은 NVIDIA 드라이버 구성요소라 넣지 않습니다. 쓰는 CUDA 버전을 지원하는 드라이버가 필요합니다.
-- **tkinter가 없습니다.** python.org embeddable 런타임에는 tkinter·venv·ensurepip·idlelib가 들어 있지 않습니다. GUI는 PySide6처럼 휠로 설치되는 툴킷을 쓰세요.
+- **GUI 툴킷.** PySide6·PyQt6·PyQt5·tkinter·customtkinter를 확인했습니다(창 표시, 한글 렌더링, 이미지 플러그인, 한글·공백 경로로 옮긴 번들). 툴킷마다 알아 둘 것:
+  - **PyQt5**: 최신 `PyQt5-Qt5`에는 Windows 휠이 없습니다(5.15.2가 마지막). `uv.lock`은 모든 OS에 같은 버전을 고르므로 `pyproject.toml`에 아래를 넣고 `uv lock`을 하세요. 빠뜨리면 빌드가 이 해결책을 알려 주고 멈춥니다.
+    ```toml
+    [tool.uv]
+    required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+    ```
+  - **PySide6 크기**: `PySide6`는 WebEngine 등 부가 모듈까지 받아 번들이 약 680MB입니다. 위젯만 쓰면 `PySide6-Essentials`로 바꾸세요.
+  - **Qt 5(PyQt5·PySide2)를 한글 경로에 두면** Qt가 자기 위치를 깨뜨려 "no Qt platform plugin" 오류 창에서 멈춥니다. baro 진입점이 그럴 때만 `QT_PLUGIN_PATH`를 지정해 피합니다. Qt 6은 해당하지 않습니다. PyQt5는 GPL 또는 유료 상용 라이선스이니, 사내 배포가 아니면 LGPL인 PySide6를 검토하세요.
+  - **tkinter**는 embeddable 런타임에 없어서 필요할 때 python.org 정식 배포 zip(`python-<버전>-amd64.zip`, 약 33MB, 캐시)에서 가져옵니다. 번들은 3~8MB 커집니다. 오프라인 빌드는 그 zip을 `--python-full-zip`으로 지정하세요. Matplotlib의 TkAgg처럼 실행 중에 고르는 경우는 감지하지 못하니 `tkinter = true`로 두세요.
+- **embeddable에 없는 표준 모듈**: venv·ensurepip·idlelib는 넣지 않습니다.
 - **`.pth`의 import 줄**(예: pywin32의 `import pywin32_bootstrap`)은 baro 진입점과 multiprocessing 자식에서 실행됩니다. 앱이 `sys.executable`로 직접 띄우는 하위 프로세스에서는 실행되지 않으므로, pywin32라면 거기서 `pywintypes`를 먼저 import하세요. 빌드 경고로 알려 줍니다.
 
 ## 아직 안 되는 것

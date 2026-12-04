@@ -34,6 +34,7 @@ class BaroConfig:
     args: list[str] = field(default_factory=list)          # entry 실행 인자 앞에 붙는 고정 인자
     commands: dict[str, str] = field(default_factory=dict)  # [project.scripts] → run.cmd <이름>
     service: dict = field(default_factory=dict)             # [tool.baro.service] (기본값 채움)
+    tkinter: bool | str = "auto"  # "auto" = 앱 코드나 진입 모듈 import가 tkinter를 쓰면 넣음, true = 항상, false = 안 넣음
     vc_runtime: str = "bundle"  # "bundle" = 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 세트를 runtime\에 넣음, "system" = 대상 PC 설치에 맡김
 
     @property
@@ -126,10 +127,13 @@ def load_config(project_dir: Path) -> BaroConfig:
     vc_runtime = str(tool.get("vc_runtime", "bundle"))
     if vc_runtime not in ("bundle", "system"):
         raise BaroError("config", f'[tool.baro] vc_runtime은 "bundle" 또는 "system"이어야 합니다(받은 값: "{vc_runtime}").')
+    tkinter = tool.get("tkinter", "auto")
+    if tkinter not in (True, False, "auto"):
+        raise BaroError("config", f'[tool.baro] tkinter는 true, false, "auto" 중 하나입니다(받은 값: {tkinter!r}).')
     return BaroConfig(project_dir=project_dir, name=name, version=str(version), app_id=app_id,
                       python=python, entry=entry, profile=profile,
                       prune_tests=bool(tool.get("prune_tests", True)), exclude=exclude,
-                      health=health, data_schema=data_schema, vc_runtime=vc_runtime,
+                      health=health, data_schema=data_schema, vc_runtime=vc_runtime, tkinter=tkinter,
                       args=list(args), commands=commands, service=service)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ import subprocess
 
 APPLY_MAX_PATH = 259
 ROOT_BUDGET_WARN = 100
+_TK_MISSING = re.compile(r"No module named '_?tkinter'")
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
@@ -34,7 +36,9 @@ def _smoke(cfg, bundle: Path) -> dict:
     if p.returncode != 0:
         err = decode(p.stderr)[-2000:]
         hint = "진입 모듈 import가 실패했습니다."
-        if "DLL load failed" in err:
+        if _TK_MISSING.search(err):
+            hint += ' tkinter가 필요합니다. [tool.baro] tkinter = "auto"(기본) 또는 true로 두세요.'
+        elif "DLL load failed" in err:
             hint += " 네이티브 DLL을 찾지 못했습니다. 리포트의 deps(번들 밖 의존 DLL)를 확인하세요."
         elif "ModuleNotFoundError" in err:
             hint += " pyproject.toml의 dependencies와 [tool.baro] entry를 확인하세요."
@@ -61,6 +65,7 @@ def _service_warnings(cfg) -> list[dict]:
 
 
 def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | None = None,
+          python_full_zip: Path | None = None,
           sign_key: Path | None = None, allow_unsigned_runtime: bool = False,
           strict_deps: bool = False, skip_allowlist: bool = False, log=print) -> dict:
     t0 = time.perf_counter()
@@ -108,6 +113,21 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
                          "detail": "\n".join(f"{r['file']}: {r['line']} ({r['reason']})" for r in pth["rejected"])})
     warnings += _service_warnings(cfg)
     layout.write_entry(cfg, bundle)
+    imports = pyscan.imported_top_modules(pyscan.project_files(bundle / "site-packages", inst["project_wheel"]))
+    tk: dict | None = None
+
+    def add_tk(reason: str) -> dict:
+        info = runtime.add_tkinter(runtime.fetch_full(cfg.python, python_full_zip), bundle / "runtime",
+                                   allow_unsigned=allow_unsigned_runtime)
+        info["reason"] = reason
+        layout.compile_bytecode(bundle, [bundle / "runtime" / "tkinter"])
+        log(f"  tkinter 추가({reason}): {info['tcl_version']}, 파일 {info['files']}개, {info['size_mb']}MB")
+        return info
+
+    if cfg.tkinter is True:
+        tk = add_tk("tkinter = true")
+    elif cfg.tkinter == "auto" and "tkinter" in imports:
+        tk = add_tk("앱 코드가 import")
     comp = layout.compile_bytecode(bundle)
     if not comp["ok"]:
         warnings.append({"kind": "compile", "message": "일부 파일을 바이트코드로 컴파일하지 못했습니다(해당 .py는 실행 시 컴파일되지 않고 소스로 실행).",
@@ -134,17 +154,25 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
                          "detail": ", ".join(deps["driver_or_thirdparty"])})
     step("번들 밖 DLL 검사")
 
-    smoke = _smoke(cfg, bundle)
+    try:
+        smoke = _smoke(cfg, bundle)
+    except BaroError as e:
+        # 의존성(customtkinter 등)이 진입 모듈 import 중에 tkinter를 쓰는 경우
+        if not (cfg.tkinter == "auto" and tk is None and _TK_MISSING.search(e.detail or "")):
+            raise
+        tk = add_tk("진입 모듈 import 중 필요")
+        deps = depscan.scan(bundle)
+        smoke = _smoke(cfg, bundle)
     if smoke["self_write_count"]:
         warnings.append({"kind": "self_write", "message": f"스모크 테스트 중 번들에 {smoke['self_write_count']}개 파일이 쓰였습니다(번들 불변 위반).",
                          "detail": "\n".join(smoke["self_writes"])})
-    gaps = pyscan.missing_stdlib(bundle, pyscan.imported_top_modules(
-        pyscan.project_files(bundle / "site-packages", inst["project_wheel"])))
+    gaps = pyscan.missing_stdlib(bundle, imports)
     if gaps:
         warnings.append({"kind": "stdlib_missing",
                          "message": f"앱 코드가 번들 런타임(python.org embeddable)에 없는 표준 모듈을 import합니다: {', '.join(gaps)}",
                          "detail": "\n".join(f"{m} ← {', '.join(fs)}" for m, fs in gaps.items()),
-                         "hint": "embeddable에는 tkinter·venv·ensurepip·idlelib가 없습니다. GUI는 PySide6 등 휠로 설치되는 툴킷을 쓰세요."})
+                         "hint": "embeddable에는 venv·ensurepip·idlelib가 없습니다."
+                                 + (" tkinter는 [tool.baro] tkinter = \"auto\"(기본) 또는 true면 넣습니다." if "tkinter" in gaps else "")})
     step("스모크 테스트(import)")
 
     m = manifest.build_manifest(cfg, bundle, runtime_info=rt, uv_lock_sha256=lock_sha)
@@ -180,7 +208,7 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
         "files": len(m["files"]), "size_mb": round(size / 2**20, 1),
         "runtime": {k: rt[k] for k in ("pe_files", "signed_valid", "signers", "zip_sha256")},
         "install": inst, "pruned": pruned, "pth": pth, "stdlib_missing": gaps, "compile_ok": comp["ok"], "deps": deps,
-        "vc_runtime": vc, "longest_path": len(longest), "apply_root_max_len": root_budget,
+        "vc_runtime": vc, "tkinter": tk, "longest_path": len(longest), "apply_root_max_len": root_budget,
         "smoke": smoke, "allowlist": allow, "warnings": warnings, "steps_sec": steps,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }

@@ -22,6 +22,7 @@ def cmd_build(args) -> int:
     log = (lambda *_: None) if args.json else (lambda s: print(s, flush=True))
     r = build(Path(args.project), out_dir=Path(args.out) if args.out else None,
               python_zip=Path(args.python_zip) if args.python_zip else None,
+              python_full_zip=Path(args.python_full_zip) if args.python_full_zip else None,
               sign_key=Path(args.sign_key) if args.sign_key else None,
               allow_unsigned_runtime=args.allow_unsigned_runtime, strict_deps=args.strict_deps,
               skip_allowlist=args.no_allowlist, log=log)
@@ -35,6 +36,9 @@ def cmd_build(args) -> int:
         vc = r["vc_runtime"]
         human.append(f"  VC++ 런타임 app-local: {', '.join(c['file'] for c in vc['copied'])} ({vc['vcruntime_after']})"
                      + (f", vcruntime {vc['vcruntime_before']} → {vc['vcruntime_after']} 교체" if vc["replaced_vcruntime"] else ""))
+    if r.get("tkinter"):
+        t = r["tkinter"]
+        human.append(f"  tkinter: {t['tcl_version']} 포함({t['reason']}), 파일 {t['files']}개, {t['size_mb']}MB")
     if r["allowlist"]:
         a = r["allowlist"]
         human.append(f"  허용 목록: PE {a['pe_files']}개 = 게시자 규칙 {a['publisher_rule']} + 해시 규칙 {a['hash_rule']}  ({a['csv']})")
@@ -131,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("project", nargs="?", default=".")
     b.add_argument("--out", help="출력 폴더(기본: <project>/dist/baro)")
     b.add_argument("--python-zip", help="미리 받은 python.org embeddable zip(오프라인 빌드)")
+    b.add_argument("--python-full-zip", help="미리 받은 python.org 정식 배포 zip(python-<버전>-amd64.zip). tkinter를 넣을 때 오프라인 빌드용")
     b.add_argument("--sign-key", help="ECDSA P-256 개인키(PEM). 없으면 서명 없는 개발용 빌드")
     b.add_argument("--allow-unsigned-runtime", action="store_true", help="런타임 서명 검증 실패를 무시")
     b.add_argument("--strict-deps", action="store_true", help="VC++ 런타임 누락을 오류로 처리")

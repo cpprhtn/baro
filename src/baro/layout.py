@@ -76,11 +76,12 @@ def write_entry(cfg: BaroConfig, bundle: Path) -> None:
     (bundle / "launch.cmd").write_bytes(_LAUNCH_CMD[kind].encode("ascii"))
 
 
-def compile_bytecode(bundle: Path) -> dict:
+def compile_bytecode(bundle: Path, dirs: list[Path] | None = None) -> dict:
     py = bundle / "runtime" / "python.exe"
+    dirs = dirs or [bundle / "site-packages", bundle / "app"]
     try:
         run([py, "-m", "compileall", "-q", "-f", "--invalidation-mode", "unchecked-hash",
-             "-s", bundle, "-p", "<bundle>", bundle / "site-packages", bundle / "app"],
+             "-s", bundle, "-p", "<bundle>", *dirs],
             kind="install", what="바이트코드 컴파일", env=clean_env(), cwd=bundle)
         return {"ok": True}
     except Exception as e:  # 일부 패키지의 템플릿·py2 파일은 컴파일 실패가 정상일 수 있다
