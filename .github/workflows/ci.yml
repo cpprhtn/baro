@@ -1,0 +1,17 @@
+# main push·PR마다 Windows에서 테스트. 배포는 publish.yml(v* 태그).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: pytest (실패는 공개 API로 보이는 주석으로)
+        shell: bash
+        run: uv run pytest -q --junitxml=junit.xml || { uv run python .github/ci_annotate.py junit.xml; exit 1; }

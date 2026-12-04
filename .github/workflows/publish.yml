@@ -13,7 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv run pytest -q
+      - name: pytest (실패는 공개 API로 보이는 주석으로)
+        shell: bash
+        run: uv run pytest -q --junitxml=junit.xml || { uv run python .github/ci_annotate.py junit.xml; exit 1; }
 
   build:
     needs: test
