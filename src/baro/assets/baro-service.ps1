@@ -90,6 +90,8 @@ function Set-RootAcl([string]$Sid) {
     Invoke-Icacls @($Root, '/setowner', $admins, '/T', '/C', '/Q')
     Invoke-Icacls @($Root, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F",
         "${svc}:(OI)(CI)RX", "${users}:(OI)(CI)RX", '/Q')
+    # 직접 걸린 다른 계정 항목은 /grant:r이 남긴다(하위로 다시 상속됨) → 허용 목록 밖은 지운다
+    Remove-OtherAces $Root @('S-1-5-32-544', 'S-1-5-18', $Sid, 'S-1-5-32-545')
     $private = @('data', 'logs', 'run')
     foreach ($item in Get-ChildItem -LiteralPath $Root -Force) {
         if ($private -contains $item.Name) { continue }
@@ -99,8 +101,8 @@ function Set-RootAcl([string]$Sid) {
         $p = Join-Path $Root $d
         if (-not (Test-Path -LiteralPath $p)) { [void][IO.Directory]::CreateDirectory($p) }
         Invoke-Icacls @($p, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F", "${svc}:(OI)(CI)M", '/Q')
-        # GUI 기준 강화(install)가 남긴 명시적 Users 수정 권한을 지운다(/grant:r은 다른 계정 항목을 남긴다)
-        Invoke-Icacls @($p, '/remove:g', $users, '*S-1-5-11', '*S-1-1-0', '*S-1-5-4', '/Q')
+        # GUI 기준 강화(install)가 남긴 Users 수정 등, 서비스 계정·관리자 외 항목은 모두 지운다
+        Remove-OtherAces $p @('S-1-5-32-544', 'S-1-5-18', $Sid)
         Get-ChildItem -LiteralPath $p -Force | ForEach-Object { Invoke-Icacls @($_.FullName, '/reset', '/T', '/C', '/Q') }
     }
 }

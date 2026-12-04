@@ -210,6 +210,52 @@ def test_apply_script_extra_files_and_version_spelling(tmp_path, keys):
     assert ps("apply", "-Package", pk["1.1.0.1"])[0] == 0              # 4자리 버전은 더 높다
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="baro-apply.ps1은 Windows PowerShell 5.1 대상")
+def test_state_files_are_validated(tmp_path, keys):
+    """current.txt·pending.json 값은 경로가 되므로 버전 형식만 받는다(PowerShell과 루트 cmd 둘 다)."""
+    kit = Path(make_kit(Path(keys["public_pem"]), tmp_path / "kit")["kit"])
+    root = tmp_path / "dev" / "app"
+    pk = {v: Path(pack(fake_bundle(tmp_path / "b", keys, v), tmp_path / "pkgs")["package"]) for v in ("1.0.0", "1.1.0")}
+
+    def ps(*a):
+        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                            str(kit / "baro-apply.ps1"), *map(str, a), "-Root", str(root), "-Json"],
+                           capture_output=True)
+        out = p.stdout.decode("utf-8")
+        return p.returncode, json.loads(out[out.index("{"):])
+
+    rc, j = ps("install", "-Package", pk["1.0.0"])
+    assert rc == 0 and j["trust_keys"] == [keys["key_id"]] and keys["key_id"] in j["message"]
+    assert ps("apply", "-Package", pk["1.1.0"])[0] == 0
+    cur = root / "current.txt"
+
+    # current.txt가 다른 곳을 가리키면: PowerShell은 17, 루트 cmd는 그 위치의 파일을 실행하지 않고 17
+    planted = root.parent / "evil"
+    planted.mkdir()
+    marker = tmp_path / "pwned.txt"
+    (planted / "launch.cmd").write_text(f'@echo pwned> "{marker}"\r\n', encoding="ascii")
+    cur.write_text("..\\..\\evil", encoding="ascii")
+    rc, j = ps("apply", "-Package", pk["1.1.0"])
+    assert rc == 17 and "current.txt" in j["message"]
+    assert ps("status")[0] == 17
+    for script in ("launch.cmd", "run.cmd", "launch-job.cmd"):
+        r = subprocess.run(["cmd", "/c", str(root / script)], capture_output=True)
+        assert r.returncode == 17, script
+    assert not marker.exists()
+    cur.write_text("1.1.0", encoding="ascii")
+    assert ps("verify")[0] == 0
+
+    # pending.json: 형식이 아니거나 없는 버전이면 복구하지 않고 17, current는 그대로, 파일은 남김
+    pending = root / "pending.json"
+    for bad in ('{"from": "..\\\\..\\\\evil", "to": "1.1.0"}', '{"from": "0.9.0", "to": "1.1.0"}'):
+        pending.write_text(bad, encoding="utf-8")
+        rc, j = ps("recover")
+        assert rc == 17 and pending.exists() and cur.read_text(encoding="ascii").strip() == "1.1.0", bad
+    pending.write_text('{"from": "1.0.0", "to": "1.1.0"}', encoding="utf-8")
+    assert ps("recover")[0] == 0 and not pending.exists()
+    assert cur.read_text(encoding="utf-8").strip() == "1.0.0"
+
+
 def test_keygen_password_protects_private_key(tmp_path, monkeypatch):
     monkeypatch.setenv(signing.PASSWORD_ENV, "correct horse")
     signing._KEY_CACHE.clear()

@@ -4,7 +4,7 @@
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.2.2 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업), GUI 툴킷(Qt·tkinter) 지원이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
+> **상태: v0.2.3 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업), GUI 툴킷(Qt·tkinter) 지원이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -49,13 +49,14 @@ baro build . --sign-key C:\keys\baro-release.key.pem         # 번들 + 서명
 baro pack dist\baro\my-app-1.0.0                             # 업데이트 패키지 my-app-1.0.0.zip
 ```
 
-현장 PC (키트는 한 번 들여놓고, 이후에는 zip만 반입):
+현장 PC(관리자 PowerShell). 키트는 관리자만 쓸 수 있는 곳에 한 번 들여놓고, 이후에는 zip만 반입합니다.
 
 ```powershell
-C:\baro-kit\baro-apply.cmd install  -Root C:\apps\my-app -Package E:\my-app-1.0.0.zip
+$kit = "C:\Program Files\baro-kit"
+& "$kit\baro-apply.cmd" install  -Root C:\apps\my-app -Package E:\my-app-1.0.0.zip   # 출력된 신뢰 키 ID를 키트 README와 맞춰 본다
 C:\apps\my-app\launch.cmd
-C:\baro-kit\baro-apply.cmd apply    -Root C:\apps\my-app -Package E:\my-app-1.1.0.zip
-C:\baro-kit\baro-apply.cmd rollback -Root C:\apps\my-app
+& "$kit\baro-apply.cmd" apply    -Root C:\apps\my-app -Package E:\my-app-1.1.0.zip
+& "$kit\baro-apply.cmd" rollback -Root C:\apps\my-app
 ```
 
 예제는 [`examples/vision-hmi`](https://github.com/cpprhtn/baro/tree/main/examples/vision-hmi)에 있습니다(numpy + OpenCV + PySide6).
@@ -136,7 +137,14 @@ C:\apps\my-app\
 - **폴더 권한**: 관리자가 실행하는 스크립트와 그 스크립트가 검증·실행하는 파일을 일반 사용자가 바꿀 수 있으면 권한 상승 통로가 됩니다. `C:\` 바로 아래 새 폴더는 Windows 기본값으로 일반 사용자(Authenticated Users)가 수정할 수 있습니다.
   - 관리자 PowerShell에서 `install`·`apply`·`rollback`을 실행하면, 앱 루트를 관리자·SYSTEM만 쓸 수 있게 바꿉니다. 일반 사용자는 읽기·실행만 되고, `data\`·`logs\`·`run\`만 수정할 수 있습니다. 그 뒤의 업데이트는 관리자 권한이 필요합니다.
   - 관리자가 아니면 바꾸지 않고, 루트를 다른 계정이 수정할 수 있다고 경고합니다. 사용자 프로필 아래 루트는 그 사용자의 앱으로 보고 건드리지 않습니다.
-  - 키트 폴더를 다른 계정이 수정할 수 있으면 관리자 실행 때 경고합니다. 키트는 관리자만 쓸 수 있는 곳(예: `C:\Program Files\baro-kit`)에 두세요.
+  - 키트 폴더를 다른 계정이 수정할 수 있으면 관리자 실행 때 경고합니다. 키트는 관리자만 쓸 수 있는 곳(예: `C:\Program Files\baro-kit`)에 두세요. USB(FAT·exFAT)처럼 권한이 없는 드라이브도 "누구나 수정 가능"으로 경고합니다. 멈추지는 않습니다. 대신 `install` 결과에 이 장비가 믿게 된 신뢰 키 ID가 나오니, 빌드 PC에서 만든 키트 README의 ID와 맞춰 보세요.
+  - 권한을 강화하기 전 상태는 믿지 않습니다. 이미 설치된 루트의 권한을 이번에 처음 막았다면 다음을 합니다.
+    - 모든 버전 폴더의 서명·해시·추가 파일을 검사하고, 다르면 멈춥니다(10).
+    - `trust.json`에 키트에 없는 신뢰 키가 있으면 멈춥니다(18). 정상적인 키 교체로 추가한 키라면 `-Force`로 계속합니다.
+    - 루트의 cmd와 키트 사본을 다시 씁니다.
+  - 서비스가 등록된 것으로 보이는 루트를 다른 계정이 수정할 수 있으면 멈춥니다. `service install`을 다시 실행해 권한을 강화하세요.
+  - 다른 사용자 프로필 아래의 루트를 관리자가 다루면 경고합니다.
+- `current.txt`·`pending.json`의 값은 경로가 되므로 버전 형식만 받습니다. 형식이 아니면 PowerShell 명령과 루트의 cmd(`launch.cmd`·`run.cmd` 등) 모두 실행하지 않고 17로 끝납니다.
 - 버전은 뒤의 0을 무시하고 비교합니다(`1.2` = `1.2.0`). 표기만 다른 같은 버전은 apply가 거부합니다.
 
 종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 19 서비스 시작·상태 확인 실패(가능하면 이전 버전으로 되돌림), 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.

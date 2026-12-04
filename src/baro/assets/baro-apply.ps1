@@ -62,7 +62,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.2.2'
+$ScriptVersion = '0.2.3'
 if ($Json) {
     # 기계가 읽는 출력은 UTF-8로 고정(PowerShell 5.1 기본은 콘솔 코드 페이지, 예: CP949)
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -194,7 +194,14 @@ function Read-Current {
     if (-not (Test-Path -LiteralPath $CurrentFile)) { return $null }
     $fs = New-Object IO.FileStream($CurrentFile, [IO.FileMode]::Open, [IO.FileAccess]::Read,
         ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
-    try { $r = New-Object IO.StreamReader($fs); return $r.ReadToEnd().Trim() } finally { $fs.Dispose() }
+    try { $r = New-Object IO.StreamReader($fs); $v = $r.ReadToEnd().Trim() } finally { $fs.Dispose() }
+    # 이 값은 releases\<값>\ 경로가 된다. 버전 형식이 아니면(예: ..\..\Users\Public\x) 다른 곳의 파일을 실행하게 된다.
+    if ($v -and $v -notmatch $VersionPattern) {
+        $shown = if ($v.Length -gt 40) { $v.Substring(0, 40) + '…' } else { $v }
+        Complete-Action 17 "current.txt 값이 버전 형식이 아닙니다('$shown'). 변조됐을 수 있습니다. 앱 루트를 확인한 뒤 다시 install하세요."
+    }
+    if (-not $v) { return $null }
+    return $v
 }
 
 function Get-BytesSha256Hex([byte[]]$Bytes) {
@@ -343,8 +350,19 @@ function Open-Lock {
 function Invoke-Recover {
     $acts = @()
     if (Test-Path -LiteralPath $PendingFile) {
-        $from = $null
-        try { $from = Get-Field (ConvertFrom-JsonBytes ([IO.File]::ReadAllBytes($PendingFile))) 'from' $null } catch { }
+        $p = $null
+        try { $p = ConvertFrom-JsonBytes ([IO.File]::ReadAllBytes($PendingFile)) } catch { }
+        $from = [string](Get-Field $p 'from' '')
+        $to = [string](Get-Field $p 'to' '')
+        # from은 그대로 current.txt가 된다: 버전 형식이고 실제로 있는 버전 폴더여야 한다
+        foreach ($v in @($from, $to)) {
+            if ($v -and $v -notmatch $VersionPattern) {
+                Complete-Action 17 "pending.json 값이 버전 형식이 아닙니다. 변조됐을 수 있어 복구하지 않았습니다. 확인 후 지우세요: $PendingFile"
+            }
+        }
+        if ($from -and -not (Test-Path -LiteralPath (Join-Path $Releases "$from\manifest.json"))) {
+            Complete-Action 17 "pending.json이 가리키는 이전 버전($from)이 장비에 없어 복구하지 않았습니다. 확인 후 지우세요: $PendingFile"
+        }
         if ($from) { Set-FileAtomic $CurrentFile $from; $acts += "미완료 전환 → $from 으로 복구" }
         Remove-Item -LiteralPath $PendingFile -Force
     }
@@ -395,7 +413,14 @@ function Test-WritableByOthers([string]$Path) {
     # 하위에만 상속되는 항목도 센다(그 폴더 아래 파일을 바꿀 수 있으므로).
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    foreach ($a in (Get-Acl -LiteralPath $Path).Access) {
+    # FAT·exFAT(USB 등)처럼 권한이 없는 파일 시스템은 누구나 쓸 수 있다. 조회가 실패해도 작업을 멈추지 않고 '쓰기 가능'으로 본다.
+    try {
+        $fmt = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)))).DriveFormat
+        if ($fmt -and $fmt -notmatch '^(NTFS|ReFS)$') { return $true }
+    } catch { }   # UNC 경로 등은 아래 ACL 조회로
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return $true }
+    if (-not $acl -or -not $acl.Access) { return $true }
+    foreach ($a in $acl.Access) {
         if ([string]$a.AccessControlType -ne 'Allow') { continue }
         if (-not ([int]$a.FileSystemRights -band $WriteRights)) { continue }
         try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$a.IdentityReference }
@@ -414,21 +439,55 @@ function Invoke-IcaclsChecked([string[]]$IcaclsArgs) {
     if ($LASTEXITCODE -ne 0) { Complete-Action 20 "권한 설정 실패(icacls $($IcaclsArgs -join ' ')): $out" }
 }
 
+function Remove-OtherAces([string]$Path, [string[]]$AllowedSids) {
+    # /inheritance:r은 상속 항목만, /grant:r은 지정한 계정 항목만 바꾼다. 그 밖에 직접 걸린 허용 항목
+    # (예: 누군가 루트에 준 Authenticated Users 수정)은 남아서 하위로 다시 상속된다 → 허용 목록 밖은 모두 지운다.
+    $acl = Get-Acl -LiteralPath $Path
+    $sids = @($acl.Access | Where-Object { -not $_.IsInherited -and [string]$_.AccessControlType -eq 'Allow' } | ForEach-Object {
+            try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { [string]$_.IdentityReference }
+        } | Where-Object { $_ -and $AllowedSids -notcontains $_ } | Sort-Object -Unique)
+    foreach ($s in $sids) {
+        $id = if ($s -like 'S-1-*') { "*$s" } else { $s }
+        Invoke-IcaclsChecked @($Path, '/remove:g', $id, '/Q')
+    }
+}
+
 function Protect-AppRoot {
-    # install·apply·rollback 때. 서비스 루트는 service/schedule install이 서비스 계정 기준으로 이미 강화했다.
-    if ((Test-ServiceRoot) -or (Test-UnderUserProfile $Root)) { return }
+    # install·apply·rollback의 맨 처음(복구·current.txt 읽기보다 먼저). 권한이 이미 막혀 있으면 아무것도 하지 않는다.
+    $isAdmin = Test-IsAdmin
+    if (Test-UnderUserProfile $Root) {
+        # 그 사용자의 앱으로 보고 건드리지 않는다. 다만 관리자가 남의 프로필 아래 루트를 다루면 알린다.
+        $own = $env:USERPROFILE -and ($Root + '\').StartsWith([IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+        if ($isAdmin -and -not $own) {
+            Add-Warning "다른 사용자 프로필 아래의 앱 루트($Root)입니다. 그 사용자가 바꿔 둔 파일을 관리자 권한으로 헬스체크·실행하게 됩니다. C:\apps\<앱>처럼 프로필 밖에 두세요."
+        }
+        return
+    }
+    try { $fmt = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot($Root))).DriveFormat } catch { $fmt = '' }
+    if ($fmt -and $fmt -notmatch '^(NTFS|ReFS)$') {
+        Add-Warning "앱 루트가 권한을 지원하지 않는 파일 시스템($fmt)에 있어 보호할 수 없습니다. 누구나 앱 파일을 바꿀 수 있습니다. NTFS 드라이브에 설치하세요."
+        return
+    }
     $check = @($Root, $Releases, (Join-Path $Root 'baro'))
     if (-not @($check | Where-Object { Test-WritableByOthers $_ }).Count) { return }
-    if (-not (Test-IsAdmin)) {
+    if (Test-ServiceRoot) {
+        # service install은 항상 권한을 강화한다. 그런데 다른 계정이 쓸 수 있다면 권한이 풀렸거나
+        # baro\service.json이 가짜다(0.2.1 이전 GUI 루트는 이 파일도 일반 사용자가 쓸 수 있었다). 건너뛰지 않고 멈춘다.
+        Complete-Action 17 "서비스가 등록된 것으로 보이는 루트인데 다른 계정이 수정할 수 있습니다. 관리자 PowerShell에서 'service install'을 다시 실행해 권한을 강화하세요. 서비스를 쓰지 않는다면 $(Join-Path $Root 'baro\service.json')을 확인하세요."
+    }
+    if (-not $isAdmin) {
         Add-Warning "앱 루트($Root)를 일반 사용자가 수정할 수 있습니다. 관리자가 나중에 apply하면 바뀐 파일이 관리자 권한으로 실행될 수 있습니다. 관리자 PowerShell에서 실행하면 baro가 권한을 강화합니다."
         return
     }
+    $existing = Test-Path -LiteralPath $CurrentFile
     # GUI 앱은 로그인한 사용자 계정으로 돈다: 앱 파일은 읽기·실행만, data·logs·run만 수정 가능
     $admins = '*S-1-5-32-544'; $system = '*S-1-5-18'; $users = '*S-1-5-32-545'
     $private = @('data', 'logs', 'run')
     foreach ($d in $private) { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
     Invoke-IcaclsChecked @($Root, '/setowner', $admins, '/T', '/C', '/Q')
     Invoke-IcaclsChecked @($Root, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F", "${users}:(OI)(CI)RX", '/Q')
+    $allowed = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-32-545')
+    Remove-OtherAces $Root $allowed
     foreach ($item in Get-ChildItem -LiteralPath $Root -Force) {
         if ($private -contains $item.Name) { continue }
         Invoke-IcaclsChecked @($item.FullName, '/reset', '/T', '/C', '/Q')
@@ -436,9 +495,41 @@ function Protect-AppRoot {
     foreach ($d in $private) {
         $p = Join-Path $Root $d
         Invoke-IcaclsChecked @($p, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F", "${users}:(OI)(CI)M", '/Q')
+        Remove-OtherAces $p $allowed
         Get-ChildItem -LiteralPath $p -Force | ForEach-Object { Invoke-IcaclsChecked @($_.FullName, '/reset', '/T', '/C', '/Q') }
     }
     $Result['acl'] = '앱 루트 권한 강화(관리자·SYSTEM 전체, 사용자 읽기·실행, data·logs·run만 사용자 수정)'
+    if ($existing) { Test-StateAfterHarden }
+}
+
+function Get-KitKeyIds {
+    if (-not (Test-Path -LiteralPath $PubKeyFile)) { return @() }
+    return @([IO.File]::ReadAllLines($PubKeyFile) | Where-Object { $_.Trim() } | ForEach-Object { (ConvertFrom-KeyBlob $_).id } | Where-Object { $_ })
+}
+
+function Test-StateAfterHarden {
+    # 방금 권한을 강화했다 = 그 전까지 다른 계정이 이 루트를 바꿀 수 있었다. 그 사이 바뀌었을 수 있는 것을 믿지 않는다.
+    # 1) 신뢰 키: 키트에 없는 키가 trust.json에 있으면 멈춘다(그 키로 재서명한 버전은 아래 무결성 검사도 통과하므로).
+    if (Test-Path -LiteralPath $TrustFile) {
+        $kit = Get-KitKeyIds
+        $extra = @((Get-Trust).keys | ForEach-Object { $_.id } | Where-Object { $kit -notcontains $_ })
+        if ($extra.Count) {
+            $msg = "trust.json에 키트에 없는 신뢰 키가 있습니다: $($extra -join ', '). 권한을 강화하기 전에는 다른 계정이 이 파일을 바꿀 수 있었습니다."
+            if (-not $Force) { Complete-Action 18 "$msg baro trust로 적용한 정상 키 교체가 맞으면 -Force로 다시 실행하세요. 아니면 앱 루트를 지우고 다시 install하세요." }
+            Add-Warning "$msg -Force로 계속했습니다."
+        }
+    }
+    # 2) 모든 버전 폴더: 서명·해시·추가 파일
+    foreach ($r in (Get-Releases)) {
+        $script:IntegrityNote = ''
+        $c = Test-ReleaseIntegrity $r.Path
+        if ($c -ne 0) {
+            Complete-Action $c "권한을 강화하기 전 상태를 검사했더니 $($r.Version) 이(가) 매니페스트와 다릅니다(그동안 다른 계정이 쓸 수 있었음). $script:IntegrityNote 앱 루트를 지우고 다시 install하세요."
+        }
+    }
+    # 3) 루트의 cmd와 키트 사본은 매니페스트 밖이라 다시 쓴다
+    Write-RootLauncher
+    $Result['acl'] += ' / 강화 전 상태 검사 통과(신뢰 키, 모든 버전 폴더), 루트 스크립트 다시 씀'
 }
 
 function Test-KitWritable {
@@ -446,7 +537,9 @@ function Test-KitWritable {
     if (-not (Test-IsAdmin)) { return }
     $kit = @($PSScriptRoot) + @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Force | ForEach-Object FullName)
     if (@($kit | Where-Object { Test-WritableByOthers $_ }).Count) {
-        Add-Warning "키트 폴더($PSScriptRoot)를 일반 사용자가 수정할 수 있습니다. 관리자로 실행하는 스크립트가 바꿔치기될 수 있으니 관리자만 쓸 수 있는 곳(예: C:\Program Files\baro-kit)에 두세요."
+        $w = "키트 폴더($PSScriptRoot)를 일반 사용자가 수정할 수 있습니다. 관리자로 실행하는 스크립트가 바꿔치기될 수 있으니 관리자만 쓸 수 있는 곳(예: C:\Program Files\baro-kit)에 두세요."
+        if ($Action -eq 'install') { $w += ' 특히 install은 키트의 공개키를 신뢰의 출발점으로 삼으니, 결과의 신뢰 키 ID를 빌드 PC에서 만든 키트 README의 ID와 맞춰 보세요.' }
+        Add-Warning $w
     }
 }
 
@@ -682,21 +775,28 @@ function Write-RootScripts {
     # cmd는 ASCII로 쓰므로 주석도 영어.
     $recover = 'if exist "%BARO_ROOT%pending.json" powershell -NoProfile -ExecutionPolicy Bypass -File "%BARO_ROOT%baro\baro-apply.ps1" recover -Root "%BARO_ROOT%." >nul 2>&1'
     $head = @('setlocal', 'set "BARO_ROOT=%~dp0"')   # 각 스크립트는 '@echo off', 'rem 설명' 다음에 이것
-    $ver = 'set /p BARO_VER=<"%BARO_ROOT%current.txt"'
+    # current.txt는 releases\<값>\ 경로가 된다. 숫자·점 외 문자, 점으로 시작, '..'이 있으면(예: ..\..\x) 실행하지 않는다.
+    # findstr이 파일을 직접 읽으므로 값의 & | 같은 문자가 cmd 구문으로 해석되지 않는다.
+    # (/x나 $는 줄바꿈 없이 끝나는 마지막 줄에서 맞지 않으므로 '허용 안 되는 것을 찾는' 식으로 쓴다)
+    # (&&·|| 뒤 괄호 안의 exit /b는 cmd /c로 부르면 종료 코드를 잃으므로 줄을 나눠 if errorlevel로 쓴다)
+    $ver = @('set "BARO_VER="', 'set /p BARO_VER=<"%BARO_ROOT%current.txt"',
+        'findstr /r "[^0-9.] ^\. \.\." "%BARO_ROOT%current.txt" >nul',
+        'if not errorlevel 1 (echo baro: current.txt is not a version number 1>&2& exit /b 17)',
+        'if not defined BARO_VER exit /b 17')
     $rel = '%BARO_ROOT%releases\%BARO_VER%'
     $scripts = @{
         # 미완료 전환을 복구한 뒤 현재 버전 실행
-        'launch.cmd' = @('@echo off', 'rem baro: recover an interrupted switch, then run the current version') + $head + @($recover, $ver,
+        'launch.cmd' = @('@echo off', 'rem baro: recover an interrupted switch, then run the current version') + $head + @($recover) + $ver + @(
             "call `"$rel\launch.cmd`" %*")
         # 관리 명령: run.cmd <명령> [인자] / run.cmd -m <모듈> [인자]
-        'run.cmd' = @('@echo off', 'rem baro: run a management command of the current version (run.cmd <command> [args] / run.cmd -m <module> [args])') + $head + @($recover, $ver,
+        'run.cmd' = @('@echo off', 'rem baro: run a management command of the current version (run.cmd <command> [args] / run.cmd -m <module> [args])') + $head + @($recover) + $ver + @(
             'set "BARO_PYFLAGS="', "if exist `"$rel\app\__baro_pyflags__.txt`" set /p BARO_PYFLAGS=<`"$rel\app\__baro_pyflags__.txt`"",
             "`"$rel\runtime\python.exe`" %BARO_PYFLAGS% -B `"$rel\app\__baro_cmd__.py`" %*", 'exit /b %ERRORLEVEL%')
         # 작업 스케줄러가 부르는 서비스 호스트. 복구는 하지 않는다(서비스 계정은 루트에 쓸 수 없음).
         'launch-service.cmd' = @('@echo off', 'rem baro: service host started by Task Scheduler (no recovery: the service account cannot write the root)') + $head + @(
-            'set "BARO_WATCH_PARENT=1"', $ver, "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" serve", 'exit /b %ERRORLEVEL%')
+            'set "BARO_WATCH_PARENT=1"') + $ver + @("`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" serve", 'exit /b %ERRORLEVEL%')
         'launch-job.cmd' = @('@echo off', 'rem baro: scheduled job started by Task Scheduler (one run per trigger)') + $head + @(
-            'set "BARO_WATCH_PARENT=1"', $ver, "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" once", 'exit /b %ERRORLEVEL%')
+            'set "BARO_WATCH_PARENT=1"') + $ver + @("`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" once", 'exit /b %ERRORLEVEL%')
     }
     foreach ($name in $scripts.Keys) {
         [IO.File]::WriteAllText((Join-Path $Root $name), (($scripts[$name] -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
@@ -782,9 +882,9 @@ function Restart-App([string]$NewVer) {
 
 function Invoke-Install {
     $lock = Open-Lock
+    Protect-AppRoot   # 복구·current.txt보다 먼저: 다른 계정이 쓸 수 있던 동안 바뀐 상태를 쓰기 전에 막는다
     if (Read-Current) { Complete-Action 17 "이미 설치돼 있습니다(현재 $(Read-Current)). 업데이트는 apply를 쓰세요." }
     [void](Invoke-Recover)
-    Protect-AppRoot
     $pkg = Open-VerifiedPackage ''
     $Result.to = $pkg.Version
     Test-PathLengths $pkg
@@ -796,17 +896,20 @@ function Invoke-Install {
     Set-FileAtomic $CurrentFile $pkg.Version
     Write-RootLauncher
     if ((Get-Trust).source -eq 'kit') { Save-TrustStore (Get-Trust) }   # 이후로는 <루트>\baro\trust.json이 기준
+    # 이 장비가 앞으로 믿을 키의 출발점: 사람이 키트 README(빌드 PC에서 만든 것)의 ID와 맞춰 본다
+    $ids = @((Get-Trust).keys | ForEach-Object { $_.id })
+    $Result['trust_keys'] = $ids
     $lock.Dispose()
-    Complete-Action 0 "설치 완료: $($pkg.AppId) $($pkg.Version) ($($hc.detail)). 실행: $(Join-Path $Root 'launch.cmd')"
+    Complete-Action 0 "설치 완료: $($pkg.AppId) $($pkg.Version) ($($hc.detail)). 실행: $(Join-Path $Root 'launch.cmd'). 신뢰 키 ID: $($ids -join ', ') (빌드 PC에서 만든 키트 README의 ID와 같은지 확인하세요)"
 }
 
 function Invoke-Apply {
     $lock = Open-Lock
+    Protect-AppRoot
     [void](Invoke-Recover)
     $cur = Read-Current
     if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다. 처음에는 install을 쓰세요.' }
     $Result.from = $cur
-    Protect-AppRoot
     $curM = Read-Manifest (Join-Path $Releases $cur)
     $curApp = [string](Get-Field $curM 'app_id' '')
     $pkg = Open-VerifiedPackage $curApp
@@ -846,11 +949,11 @@ function Invoke-Apply {
 
 function Invoke-Rollback {
     $lock = Open-Lock
+    Protect-AppRoot
     [void](Invoke-Recover)
     $cur = Read-Current
     if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다.' }
     $Result.from = $cur
-    Protect-AppRoot
     $all = Get-Releases
     if ($Version) {
         $target = $all | Where-Object { $_.Version -eq $Version } | Select-Object -First 1
