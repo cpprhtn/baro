@@ -1,0 +1,19 @@
+[project]
+name = "fastapi-service"
+version = "1.0.0"
+description = "baro 예제: FastAPI(uvicorn)를 Windows 서비스(작업 스케줄러 + 감독기)로 운영"
+requires-python = ">=3.14"
+dependencies = ["fastapi", "uvicorn"]
+
+[build-system]
+requires = ["uv_build>=0.10,<0.11"]
+build-backend = "uv_build"
+
+[tool.baro]
+python = "3.14.10"
+entry = "uvicorn.main:main"
+args = ["fastapi_service.app:app", "--host", "0.0.0.0", "--port", "8000"]
+profile = "service"
+
+[tool.baro.service]
+health_url = "http://127.0.0.1:8000/health"

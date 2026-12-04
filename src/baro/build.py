@@ -42,6 +42,24 @@ def _smoke(cfg, bundle: Path) -> dict:
     return {"ok": True, "self_writes": writes[:20], "self_write_count": len(writes)}
 
 
+def _service_warnings(cfg) -> list[dict]:
+    """감독기(콘솔 없음) 아래에서 문제가 되는 서버 실행 방식."""
+    if cfg.profile != "service":
+        return []
+    out, args = [], list(cfg.args)
+    if "--reload" in args:
+        out.append({"kind": "service", "message": "서비스에서 --reload는 쓰지 마세요(파일 감시 자식 프로세스가 정상 종료되지 않음)."})
+    for i, a in enumerate(args):
+        n = a.split("=", 1)[1] if a.startswith("--workers=") else (args[i + 1] if a == "--workers" and i + 1 < len(args) else None)
+        if n and n.isdigit() and int(n) > 1:
+            out.append({"kind": "service", "message": f"--workers {n}: Windows에서 워커 종료는 콘솔 신호(CTRL_BREAK)가 필요해 서비스에서 실패합니다.",
+                        "hint": "워커 1개로 두거나, PC에 여러 서비스를 다른 포트로 띄우세요."})
+    if "runserver" in args or cfg.entry_module.endswith("runserver"):
+        out.append({"kind": "service", "message": "Django runserver는 운영용이 아니고, 자동 리로더가 프로세스를 이중으로 띄웁니다.",
+                    "hint": "waitress로 띄우세요. 예: 앱에 serve() 함수를 두고 waitress.serve(application, host=\"0.0.0.0\", port=8000) 호출, entry = \"mysite.serve:serve\""})
+    return out
+
+
 def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | None = None,
           sign_key: Path | None = None, allow_unsigned_runtime: bool = False,
           strict_deps: bool = False, skip_allowlist: bool = False, log=print) -> dict:
@@ -88,6 +106,7 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
     if pth["rejected"]:
         warnings.append({"kind": "pth", "message": f".pth 경로 줄 {len(pth['rejected'])}개를 무시했습니다(번들 밖이거나 없는 폴더).",
                          "detail": "\n".join(f"{r['file']}: {r['line']} ({r['reason']})" for r in pth["rejected"])})
+    warnings += _service_warnings(cfg)
     layout.write_entry(cfg, bundle)
     comp = layout.compile_bytecode(bundle)
     if not comp["ok"]:

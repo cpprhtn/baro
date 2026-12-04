@@ -37,6 +37,9 @@ def build_manifest(cfg: BaroConfig, bundle: Path, *, runtime_info: dict, uv_lock
         "entrypoint": {"entry": cfg.entry, "launcher": "launch.cmd"},
         "health": cfg.health_spec,
         "data_schema": cfg.data_schema,
+        "args": list(cfg.args),
+        "commands": dict(cfg.commands),          # run.cmd <이름> → module:func
+        "service": cfg.service_spec,             # 서비스·예약 작업 감독기와 장비 쪽 apply가 읽는다
         "python": {"version": cfg.python, "source": "python.org embeddable",
                    "zip_sha256": runtime_info["zip_sha256"]},
         "build": {"baro_version": __version__, "uv_lock_sha256": uv_lock_sha256,

@@ -4,7 +4,7 @@
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.1.3 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
+> **상태: v0.2.0 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업)가 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -29,7 +29,10 @@ profile = "gui"               # gui | service | job (자동 감지하지 않음)
 # health = "my_app.health:check"  # 장비 적용 전 헬스체크(None·True·0 반환 시 통과). 기본: 진입 모듈 import, "none"이면 생략
 # data_schema = 1             # 데이터 형식이 바뀌면 올린다(낮아지는 롤백은 장비에서 막힘)
 # vc_runtime = "bundle"       # 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 런타임을 번들에 넣음. "system"이면 대상 PC 설치에 맡김
+# args = ["myapi.app:app", "--port", "8000"]  # entry 실행 인자 앞에 붙는 고정 인자
 ```
+
+`[project.scripts]`에 정의한 명령은 장비에서 `run.cmd <명령>`으로 실행됩니다(예: Django `run.cmd mysite-manage migrate`). 서버 앱은 아래 [서버 모드](#서버-모드-서비스예약-작업)를 보세요.
 
 `[project] version`은 `1.2.3`처럼 숫자와 점만 씁니다. 장비에서 버전 순서를 비교하기 때문입니다.
 
@@ -128,7 +131,7 @@ C:\apps\my-app\
 - **`apply`·`rollback`에 `-Restart`**: 실행 중인 GUI 앱 창에 종료를 요청(WM_CLOSE)하고, 끝나면 **원래 실행 인자 그대로** 새 버전을 띄웁니다. 강제 종료는 하지 않습니다. 창이 없는 프로세스, 다른 사용자 세션의 앱, `-RestartTimeoutSec`(기본 30초) 안에 끝나지 않는 앱은 그대로 두고 경고만 남깁니다. 실행 중이 아니었으면 새로 띄우지 않습니다. 앱은 창 닫기(종료 요청)에서 작업을 저장하고 끝나도록 만들어 두세요.
 - 모든 명령에 `-Json`을 붙이면 UTF-8 JSON으로 결과를 냅니다.
 
-종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.
+종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 19 서비스 시작·상태 확인 실패(가능하면 이전 버전으로 되돌림), 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.
 
 ### 서명 키 교체
 
@@ -155,6 +158,46 @@ baro pack distaro\my-app-1.3.0 --trust rotate-2027.trust.json
 
 **허용 목록(WDAC·AppLocker)·그룹 정책 환경**: PowerShell이 Constrained Language Mode면 스크립트가 바로 종료합니다(40). 실행 정책이 그룹 정책으로 `AllSigned`로 강제되면 `-ExecutionPolicy Bypass`가 통하지 않습니다. 두 경우 모두 `baro apply-kit --cert-thumbprint <코드 서명 인증서 지문>`으로 스크립트에 서명하고, 그 서명자를 허용 목록에서 허용해야 합니다.
 
+## 서버 모드: 서비스·예약 작업
+
+FastAPI·Django 같은 서버를 Windows PC·서버에 **부팅 때 자동으로 띄우고, 죽으면 다시 살리고, 업데이트 때 정상 종료 후 새 버전으로 재시작**합니다. 추가 실행 파일 없이 Windows 작업 스케줄러와 번들 안의 감독기(표준 라이브러리 Python)를 씁니다. 주기 학습 같은 예약 작업도 같은 방식입니다.
+
+```toml
+# FastAPI(uvicorn)
+[tool.baro]
+python = "3.14.10"
+entry = "uvicorn.main:main"
+args = ["myapi.app:app", "--host", "0.0.0.0", "--port", "8000"]
+profile = "service"                       # 예약 작업은 "job"
+
+[tool.baro.service]
+health_url = "http://127.0.0.1:8000/health"   # 업데이트 뒤 이 주소가 200~399면 성공, 아니면 이전 버전으로 되돌림
+# health_timeout = 60      health_status = [200, 399]
+# stop_timeout = 20        # 정상 종료를 기다리는 시간. 넘으면 프로세스 트리를 끝냄
+# restart = "always"       # "on-failure"면 종료 코드 0일 때 다시 띄우지 않음
+# pre_start = ["mysite-manage", "migrate", "--noinput"]   # 시작 전(업데이트 땐 포인터 전환 전) 실행
+# log_days = 14  log_part_mb = 20  log_day_mb = 200
+```
+
+장비(관리자 PowerShell):
+
+```powershell
+baro-apply.cmd install -Root C:\apps\myapi -Package E:\myapi-1.0.0.zip
+baro-apply.cmd service install -Root C:\apps\myapi -FirewallPort 8000      # 등록 + 시작 + health 확인
+baro-apply.cmd service status  -Root C:\apps\myapi                         # 상태·최근 로그
+baro-apply.cmd apply -Root C:\apps\myapi -Package E:\myapi-1.1.0.zip       # 정지 → 전환 → 시작 → health
+baro-apply.cmd schedule install -Root C:\apps\train -Daily 02:00           # 예약 작업(profile = "job")
+```
+
+- **실행 계정**: 기본 `NetworkService`(네트워크에는 이 PC의 컴퓨터 계정으로 접근). `-Account LocalService | SYSTEM | <로컬 사용자>`(암호는 대화형 입력). 관리자 권한이 없으면 `-Account Interactive`(로그인한 사용자로, 로그인해 있는 동안만).
+- **폴더 권한 강화**: 서비스 계정으로 등록하면 앱 루트를 관리자·SYSTEM만 쓸 수 있게 바꿉니다. 서비스 계정은 `data\`·`logs\`·`run\`만 쓸 수 있고, 일반 사용자는 이 세 폴더에 접근할 수 없습니다. 사용자 프로필 아래 루트는 거부하니 `C:\apps\<앱>`처럼 두세요. 관리 명령(`run.cmd`)도 관리자 권한으로 실행하세요.
+- **감시**: 부팅 시 + 5분마다 확인해서 감독기가 없으면 띄웁니다. 감독기는 서버가 죽으면 1초에서 60초까지 늘려 가며 다시 띄웁니다.
+- **로그**: 서버의 stdout·stderr를 `logs\service-YYYYMMDD.NNNN.log`에 남깁니다. 하루 총량 상한을 넘으면 가장 오래된 조각부터 지웁니다. 앱 로그는 stdout으로 내보내세요(Windows에서 `TimedRotatingFileHandler`는 파일 이름 바꾸기에서 충돌합니다).
+- **업데이트**: 서비스가 등록된 루트에서는 apply·rollback이 정지 → `pre_start` → 전환 → 시작 → `health_url` 확인까지 합니다. 실패하면 이전 버전으로 되돌리고 19로 끝납니다. 데이터 스키마가 올라가는 업데이트는 DB가 이미 바뀌었을 수 있어 자동으로 되돌리지 않습니다. `-NoRestart`면 서비스를 건드리지 않습니다.
+- **정상 종료**: 감독기가 서버의 메인 스레드에 SIGINT를 보냅니다. uvicorn·waitress는 1초 안팎에 정상 종료됩니다. 서비스에서는 `--reload`, `--workers 2` 이상, Django `runserver`를 쓰지 마세요(빌드 경고).
+- **Django**: DB·`MEDIA_ROOT`는 `BARO_DATA_DIR` 아래로, 서버는 waitress로(예: 앱에 `serve()`를 두고 `waitress.serve(application, ...)`), `ALLOWED_HOSTS`에 `127.0.0.1`, 정적 파일은 빌드 전에 `collectstatic`해서 whitenoise로 서빙, `migrate`는 `pre_start`로.
+- **보안 제품**: 시작 시 실행되는 예약 작업은 EDR이 지속성 기법으로 경보할 수 있습니다. 보안팀에 작업 이름(`\baro\<앱>-<해시>`)을 알려 두세요.
+
 ## 설계 원칙 (요약)
 
 - **현장 PC에 전역 설치 없음.** Python, 패키지, VC++ 런타임이 모두 번들 안에 있습니다.
@@ -175,7 +218,7 @@ baro pack distaro\my-app-1.3.0 --trust rotate-2027.trust.json
 - 서명된 런처 exe (지금은 `launch.cmd`)
 - 차분 업데이트 패키지 (지금은 전체 패키지)
 - 허용 목록 제품별 import 형식 (AhnLab EPS, TXOne, WDAC 등)
-- 서비스 프로파일 등록, 창 없는 앱(job·service)의 자동 재시작
+- Windows 서비스 관리자(services.msc)에 보이는 진짜 서비스 (지금은 작업 스케줄러 + 감독기)
 - 리눅스 장비, Windows 외 빌드 호스트
 
 ## 라이선스

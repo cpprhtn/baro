@@ -12,6 +12,10 @@
         baro-apply.cmd verify   -Root C:\apps\vision-hmi
         baro-apply.cmd trust    -Root C:\apps\vision-hmi -Package E:\rotate-2027.trust.json
         apply·rollback에 -Restart: 실행 중인 GUI 앱에 종료를 요청하고 같은 인자로 새 버전을 띄운다.
+        baro-apply.cmd service install -Root C:\apps\api [-Account NetworkService] [-FirewallPort 8000]
+        baro-apply.cmd schedule install -Root C:\apps\train -Daily 02:00
+        서버 모드·예약 작업은 baro-service.ps1(같은 폴더)에 있다. 서비스가 등록된 루트에서 apply·rollback은
+        서비스를 정지 → (pre_start) → 전환 → 시작 → health_url 확인, 실패하면 이전 버전으로 되돌린다(19).
 
     앱 루트 레이아웃:
         releases\<ver>\  버전별 번들(설치 후 수정하지 않음)
@@ -30,12 +34,15 @@
         0 성공         2 사용법·인자    10 해시 불일치   11 서명 실패      12 다운그레이드
         13 헬스체크 실패(적용 안 함)    14 위험한 zip 항목  15 다른 앱 패키지
         16 데이터 스키마 하향 거부     17 설치 상태 불일치  18 신뢰 키 변경 거부
+        19 서비스 시작·상태 확인 실패(가능하면 이전 버전으로 되돌림)
         20 입출력       30 다른 작업 실행 중   40 PowerShell 언어 모드(FullLanguage 아님)
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('install', 'apply', 'rollback', 'recover', 'status', 'verify', 'trust')]
+    [ValidateSet('install', 'apply', 'rollback', 'recover', 'status', 'verify', 'trust', 'service', 'schedule')]
     [string]$Action,
+    [Parameter(Position = 1)]
+    [string]$Op,
     [string]$Root,
     [string]$Package,
     [string]$Version,
@@ -44,12 +51,18 @@ param(
     [int]$HealthTimeoutSec = 120,
     [switch]$Restart,
     [int]$RestartTimeoutSec = 30,
+    [switch]$NoRestart,
+    [string]$Account,
+    [int]$FirewallPort,
+    [string]$Daily,
+    [int]$EveryMinutes,
+    [switch]$AtStartup,
     [switch]$Force,
     [switch]$Json
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.1.3'
+$ScriptVersion = '0.2.0'
 if ($Json) {
     # 기계가 읽는 출력은 UTF-8로 고정(PowerShell 5.1 기본은 콘솔 코드 페이지, 예: CP949)
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -525,6 +538,21 @@ function Switch-Current([string]$From, [string]$To) {
     Remove-Item -LiteralPath $PendingFile -Force
 }
 
+function Test-ServiceRoot {
+    # 이 루트에 서비스가 등록돼 있는지(baro-service.ps1이 있을 때만 판단)
+    if (-not (Get-Command Test-ServiceInstalled -ErrorAction SilentlyContinue)) { return $false }
+    return (Test-ServiceInstalled)
+}
+
+function Remove-OldReleasesSafe([string[]]$Protect) {
+    # 예약 작업(학습)이 옛 버전으로 돌고 있으면 그 폴더를 잡고 있으므로 정리를 미룬다
+    if ((Get-Command Test-JobRunning -ErrorAction SilentlyContinue) -and (Test-JobRunning)) {
+        Add-Warning '예약 작업이 실행 중이라 이전 버전 정리를 다음 apply로 미뤘습니다.'
+        return
+    }
+    Remove-OldReleases $Protect
+}
+
 function Remove-OldReleases([string[]]$Protect) {
     $all = Get-Releases
     $kept = 0
@@ -544,20 +572,38 @@ function Write-RootLauncher {
     if ($selfDir -ne $kit) {
         Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $kit 'baro-apply.ps1') -Force
         Copy-Item -LiteralPath $PubKeyFile -Destination (Join-Path $kit 'baro-pubkey.b64') -Force
-        $cmd = Join-Path $PSScriptRoot 'baro-apply.cmd'
-        if (Test-Path -LiteralPath $cmd) { Copy-Item -LiteralPath $cmd -Destination (Join-Path $kit 'baro-apply.cmd') -Force }
+        foreach ($f in 'baro-apply.cmd', 'baro-service.ps1') {
+            $src = Join-Path $PSScriptRoot $f
+            if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $kit $f) -Force }
+        }
     }
-    $launch = @(
-        '@echo off',
-        'rem baro가 생성한 앱 루트 런처: 미완료 전환을 복구한 뒤 current.txt가 가리키는 버전을 실행한다.',
-        'setlocal',
-        'set "BARO_ROOT=%~dp0"',
-        'if exist "%BARO_ROOT%pending.json" powershell -NoProfile -ExecutionPolicy Bypass -File "%BARO_ROOT%baro\baro-apply.ps1" recover -Root "%BARO_ROOT%." >nul 2>&1',
-        'set /p BARO_VER=<"%BARO_ROOT%current.txt"',
-        'call "%BARO_ROOT%releases\%BARO_VER%\launch.cmd" %*'
-    ) -join "`r`n"
-    [IO.File]::WriteAllText((Join-Path $Root 'launch.cmd'), $launch + "`r`n", [Text.Encoding]::ASCII)
-    foreach ($d in 'data', 'logs') { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
+    Write-RootScripts
+}
+
+function Write-RootScripts {
+    # 루트의 cmd들(설치·apply·rollback 때마다 다시 쓴다: 키트가 새 기능을 가져오면 기존 장비에도 반영).
+    # cmd는 ASCII로 쓰므로 주석도 영어.
+    $recover = 'if exist "%BARO_ROOT%pending.json" powershell -NoProfile -ExecutionPolicy Bypass -File "%BARO_ROOT%baro\baro-apply.ps1" recover -Root "%BARO_ROOT%." >nul 2>&1'
+    $head = @('setlocal', 'set "BARO_ROOT=%~dp0"')   # 각 스크립트는 '@echo off', 'rem 설명' 다음에 이것
+    $ver = 'set /p BARO_VER=<"%BARO_ROOT%current.txt"'
+    $rel = '%BARO_ROOT%releases\%BARO_VER%'
+    $scripts = @{
+        # 미완료 전환을 복구한 뒤 현재 버전 실행
+        'launch.cmd' = @('@echo off', 'rem baro: recover an interrupted switch, then run the current version') + $head + @($recover, $ver,
+            "call `"$rel\launch.cmd`" %*")
+        # 관리 명령: run.cmd <명령> [인자] / run.cmd -m <모듈> [인자]
+        'run.cmd' = @('@echo off', 'rem baro: run a management command of the current version (run.cmd <command> [args] / run.cmd -m <module> [args])') + $head + @($recover, $ver,
+            "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_cmd__.py`" %*", 'exit /b %ERRORLEVEL%')
+        # 작업 스케줄러가 부르는 서비스 호스트. 복구는 하지 않는다(서비스 계정은 루트에 쓸 수 없음).
+        'launch-service.cmd' = @('@echo off', 'rem baro: service host started by Task Scheduler (no recovery: the service account cannot write the root)') + $head + @(
+            'set "BARO_WATCH_PARENT=1"', $ver, "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" serve", 'exit /b %ERRORLEVEL%')
+        'launch-job.cmd' = @('@echo off', 'rem baro: scheduled job started by Task Scheduler (one run per trigger)') + $head + @(
+            'set "BARO_WATCH_PARENT=1"', $ver, "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" once", 'exit /b %ERRORLEVEL%')
+    }
+    foreach ($name in $scripts.Keys) {
+        [IO.File]::WriteAllText((Join-Path $Root $name), (($scripts[$name] -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+    }
+    foreach ($d in 'data', 'logs', 'run') { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
 }
 
 # ---------------------------------------------------------------- 재시작(-Restart)
@@ -680,10 +726,17 @@ function Invoke-Apply {
     $hc = Invoke-HealthCheck $staging $pkg.Manifest
     if (-not $hc.ok) { Remove-Item -LiteralPath $staging -Recurse -Force; Complete-Action 13 "헬스체크 실패로 적용하지 않았습니다(현재 $cur 유지). $($hc.detail)" }
     [void](Install-Staging $staging $pkg.Version)
-    Switch-Current $cur $pkg.Version
-    $tail = '실행 중인 앱은 재시작해야 새 버전으로 바뀝니다(-Restart로 자동 재시작).'
-    if ($Restart) { $tail = Restart-App $pkg.Version }   # 이전 버전 폴더 정리 전에(실행 중이면 지워지지 않으므로)
-    Remove-OldReleases @($pkg.Version, $cur)
+    if ((Test-ServiceRoot) -and -not $NoRestart) {
+        # 서버 모드: 정지 → pre_start → 전환 → 시작 → health_url (실패하면 Complete-Action 19로 끝남)
+        $tail = Invoke-ServiceSwitch $cur $pkg.Version $true ($pkg.Schema -gt $curSchema)
+    } else {
+        Switch-Current $cur $pkg.Version
+        Write-RootScripts
+        $tail = '실행 중인 앱은 재시작해야 새 버전으로 바뀝니다(-Restart로 자동 재시작).'
+        if (Test-ServiceRoot) { $tail = '-NoRestart: 서비스는 이전 버전으로 계속 돕니다. service stop/start로 바꾸세요.' }
+        elseif ($Restart) { $tail = Restart-App $pkg.Version }   # 이전 버전 폴더 정리 전에(실행 중이면 지워지지 않으므로)
+    }
+    Remove-OldReleasesSafe @($pkg.Version, $cur)
     $lock.Dispose()
     Complete-Action 0 "적용 완료: $cur → $($pkg.Version) ($($hc.detail)). $tail"
 }
@@ -713,9 +766,15 @@ function Invoke-Rollback {
     $integrity = Test-ReleaseIntegrity $target.Path
     if ($integrity -eq 11) { Complete-Action 11 "롤백 대상 $($target.Version)의 서명을 받아들일 수 없어 롤백하지 않았습니다. $script:IntegrityNote" }
     if ($integrity -ne 0) { Complete-Action $integrity "롤백 대상 $($target.Version)의 무결성 검사 실패(손상·변조). 롤백하지 않았습니다." }
-    Switch-Current $cur $target.Version
-    $tail = '실행 중인 앱은 재시작해야 바뀝니다(-Restart로 자동 재시작).'
-    if ($Restart) { $tail = Restart-App $target.Version }
+    if ((Test-ServiceRoot) -and -not $NoRestart) {
+        $tail = Invoke-ServiceSwitch $cur $target.Version $false $false
+    } else {
+        Switch-Current $cur $target.Version
+        Write-RootScripts
+        $tail = '실행 중인 앱은 재시작해야 바뀝니다(-Restart로 자동 재시작).'
+        if (Test-ServiceRoot) { $tail = '-NoRestart: 서비스는 이전 버전으로 계속 돕니다.' }
+        elseif ($Restart) { $tail = Restart-App $target.Version }
+    }
     $lock.Dispose()
     Complete-Action 0 "롤백 완료: $cur → $($target.Version). $tail"
 }
@@ -787,6 +846,10 @@ function Invoke-Verify {
     }
 }
 
+$ServiceScript = Join-Path $PSScriptRoot 'baro-service.ps1'
+if (Test-Path -LiteralPath $ServiceScript) { . $ServiceScript }
+elseif ($Action -in 'service', 'schedule') { Complete-Action 2 "baro-service.ps1이 키트에 없습니다: $ServiceScript (baro apply-kit으로 키트를 다시 만드세요)" }
+
 try {
     switch ($Action) {
         'install' { Invoke-Install }
@@ -796,6 +859,8 @@ try {
         'status' { Invoke-Status }
         'verify' { Invoke-Verify }
         'trust' { Invoke-TrustAction }
+        'service' { Invoke-ServiceAction }
+        'schedule' { Invoke-ScheduleAction }
     }
 } catch {
     Complete-Action 20 "입출력 오류: $($_.Exception.GetType().Name): $($_.Exception.Message)"

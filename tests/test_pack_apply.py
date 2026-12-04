@@ -76,7 +76,8 @@ def test_cng_blob_matches_keygen(tmp_path, keys):
 def test_apply_kit_contents(tmp_path, keys):
     r = make_kit(Path(keys["public_pem"]), tmp_path / "kit")
     kit = Path(r["kit"])
-    assert r["files"] == ["README.txt", "baro-apply.cmd", "baro-apply.ps1", "baro-pubkey.b64"]
+    assert r["files"] == ["README.txt", "baro-apply.cmd", "baro-apply.ps1", "baro-pubkey.b64", "baro-service.ps1"]
+    assert kit.joinpath("baro-service.ps1").read_bytes()[:3] == b"\xef\xbb\xbf"
     assert kit.joinpath("baro-apply.ps1").read_bytes()[:3] == b"\xef\xbb\xbf"  # PS 5.1용 BOM
     assert kit.joinpath("baro-pubkey.b64").read_text().split() == [Path(keys["public_cng_blob"]).read_text()]
     assert r["key_ids"] == [keys["key_id"]]

@@ -39,9 +39,15 @@ baro-pubkey.b64는 이 장비가 처음 믿을 업데이트 서명 공개키다(
 실행:       C:\\apps\\<앱>\\launch.cmd
 apply·rollback에 -Restart를 붙이면 실행 중인 GUI 앱에 종료를 요청하고 같은 인자로 새 버전을 띄운다.
 
+서버 모드(관리자): baro-apply.cmd service install -Root C:\\apps\\<앱> [-Account NetworkService] [-FirewallPort 8000]
+                    service start|stop|status|uninstall, service run(콘솔 실행, 관리자 불필요)
+예약 작업(관리자): baro-apply.cmd schedule install -Root C:\\apps\\<앱> -Daily 02:00 | -EveryMinutes 60 | -AtStartup
+관리 명령:         C:\\apps\\<앱>\\run.cmd <명령> [인자]   (예: run.cmd mysite-manage migrate)
+서비스가 등록된 루트에서 apply·rollback은 서비스를 다시 시작하고 health_url을 확인한다(실패하면 되돌림, 19).
+
 모든 명령에 -Json을 붙이면 기계가 읽는 결과를 출력한다. 기록은 <앱 루트>\\logs\\baro-apply.log.
 종료 코드: 0 성공, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip,
-15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 20 입출력, 30 다른 작업 실행 중, 40 언어 모드.
+15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 19 서비스 시작·상태 확인 실패, 20 입출력, 30 다른 작업 실행 중, 40 언어 모드.
 
 신뢰 키 ID: {key_ids}
 공개키 파일 sha256: {pub_sha}
@@ -61,8 +67,8 @@ if (-not $r.SignerCertificate) { throw "서명 실패: $($r.StatusMessage)" }
 """
 
 
-def script_text() -> str:
-    return resources.files("baro").joinpath("assets/baro-apply.ps1").read_text(encoding="utf-8-sig")
+def script_text(name: str = "baro-apply.ps1") -> str:
+    return resources.files("baro").joinpath(f"assets/{name}").read_text(encoding="utf-8-sig")
 
 
 def make_kit(pubkey_pem: Path | list[Path], out_dir: Path, *, cert_thumbprint: str | None = None,
@@ -78,6 +84,8 @@ def make_kit(pubkey_pem: Path | list[Path], out_dir: Path, *, cert_thumbprint: s
     (out_dir / "baro-pubkey.b64").write_text("\n".join(blobs) + "\n", encoding="ascii")
     ps1 = out_dir / "baro-apply.ps1"
     ps1.write_text(script_text(), encoding="utf-8-sig")  # PS 5.1은 BOM이 있어야 한글을 UTF-8로 읽는다
+    svc = out_dir / "baro-service.ps1"                    # 서버 모드·예약 작업(baro-apply.ps1이 dot-source)
+    svc.write_text(script_text("baro-service.ps1"), encoding="utf-8-sig")
     (out_dir / "baro-apply.cmd").write_bytes(_CMD.encode("utf-8"))
 
     sig_status = "없음(실행 정책 Bypass로 실행. CLM·AllSigned 환경에서는 --cert-thumbprint 필요)"
@@ -85,14 +93,15 @@ def make_kit(pubkey_pem: Path | list[Path], out_dir: Path, *, cert_thumbprint: s
         with tempfile.TemporaryDirectory(prefix="baro-sign-") as td:
             sp = Path(td) / "sign.ps1"
             sp.write_text(_SIGN_PS, encoding="utf-8-sig")
-            cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", sp,
-                   "-File", ps1, "-Thumbprint", cert_thumbprint]
-            if timestamp_url:
-                cmd += ["-Timestamp", timestamp_url]
-            run(cmd, kind="signature", what="apply 스크립트 Authenticode 서명",
-                hint="인증서가 CurrentUser\\My 또는 LocalMachine\\My에 있고 코드 서명 용도인지 확인하세요.")
-        s = authenticode.check([ps1])[ps1]
-        sig_status = f"{s.status} ({s.signer})"
+            for target in (ps1, svc):
+                cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", sp,
+                       "-File", target, "-Thumbprint", cert_thumbprint]
+                if timestamp_url:
+                    cmd += ["-Timestamp", timestamp_url]
+                run(cmd, kind="signature", what=f"{target.name} Authenticode 서명",
+                    hint="인증서가 CurrentUser\\My 또는 LocalMachine\\My에 있고 코드 서명 용도인지 확인하세요.")
+        sigs = authenticode.check([ps1, svc])
+        sig_status = ", ".join(f"{p.name} {s.status} ({s.signer})" for p, s in sigs.items())
     pub_sha = sha256_file(out_dir / "baro-pubkey.b64")
     (out_dir / "README.txt").write_text(_README.format(pub_sha=pub_sha, sig=sig_status, key_ids=", ".join(key_ids)), encoding="utf-8-sig")
     return {"kit": str(out_dir), "files": sorted(p.name for p in out_dir.iterdir()),

@@ -11,7 +11,11 @@ from .errors import BaroError
 PROFILES = ("gui", "service", "job")
 _PY_EXACT = re.compile(r"^3\.(\d+)\.(\d+)$")
 _ENTRY = re.compile(r"^[A-Za-z_][\w.]*(:[A-Za-z_]\w*)?$")
-_VERSION = re.compile(r"^\d+(\.\d+){1,3}$")   # 장비 쪽 apply가 [version]으로 순서를 비교한다
+_VERSION = re.compile(r"^\d+(\.\d+){1,3}$")
+_SCRIPT = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
+SERVICE_DEFAULTS = {"restart": "always", "stop_timeout": 20, "health_url": "", "health_timeout": 60,
+                    "health_status": [200, 399], "pre_start": [], "log_days": 14, "log_part_mb": 20,
+                    "log_day_mb": 200}   # 장비 쪽 apply가 [version]으로 순서를 비교한다
 
 
 @dataclass
@@ -27,7 +31,14 @@ class BaroConfig:
     exclude: list[str] = field(default_factory=list)
     health: str = ""          # "" = 진입 모듈 import, "none" = 생략, "모듈:함수" = 호출(0/None/True면 통과)
     data_schema: int = 1      # 데이터 형식이 바뀌면 올린다. 낮아지는 롤백은 장비에서 막힌다
+    args: list[str] = field(default_factory=list)          # entry 실행 인자 앞에 붙는 고정 인자
+    commands: dict[str, str] = field(default_factory=dict)  # [project.scripts] → run.cmd <이름>
+    service: dict = field(default_factory=dict)             # [tool.baro.service] (기본값 채움)
     vc_runtime: str = "bundle"  # "bundle" = 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 세트를 runtime\에 넣음, "system" = 대상 PC 설치에 맡김
+
+    @property
+    def service_spec(self) -> dict:
+        return dict(self.service)
 
     @property
     def health_spec(self) -> dict:
@@ -102,10 +113,54 @@ def load_config(project_dir: Path) -> BaroConfig:
     data_schema = tool.get("data_schema", 1)
     if not isinstance(data_schema, int) or data_schema < 1:
         raise BaroError("config", f"[tool.baro] data_schema는 1 이상의 정수여야 합니다(받은 값: {data_schema!r}).")
+    args = tool.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise BaroError("config", "[tool.baro] args는 문자열 목록이어야 합니다.", hint='예: args = ["myapi.app:app", "--port", "8000"]')
+    commands = {}
+    for name, target in (project.get("scripts") or {}).items():
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", str(name)) or not _SCRIPT.match(str(target)):
+            raise BaroError("config", f'[project.scripts]의 "{name} = {target}" 형식을 지원하지 않습니다.',
+                            hint='"모듈:함수" 형식만 씁니다(extras 표기 [..] 없이).')
+        commands[str(name)] = str(target)
+    service = _load_service(tool.get("service", {}), commands)
     vc_runtime = str(tool.get("vc_runtime", "bundle"))
     if vc_runtime not in ("bundle", "system"):
         raise BaroError("config", f'[tool.baro] vc_runtime은 "bundle" 또는 "system"이어야 합니다(받은 값: "{vc_runtime}").')
     return BaroConfig(project_dir=project_dir, name=name, version=str(version), app_id=app_id,
                       python=python, entry=entry, profile=profile,
                       prune_tests=bool(tool.get("prune_tests", True)), exclude=exclude,
-                      health=health, data_schema=data_schema, vc_runtime=vc_runtime)
+                      health=health, data_schema=data_schema, vc_runtime=vc_runtime,
+                      args=list(args), commands=commands, service=service)
+
+
+def _load_service(raw, commands: dict[str, str]) -> dict:
+    """[tool.baro.service] 검증 + 기본값. 서비스·예약 작업 감독기와 장비 쪽 apply가 매니페스트로 읽는다."""
+    if not isinstance(raw, dict):
+        raise BaroError("config", "[tool.baro.service]는 표(table)여야 합니다.")
+    unknown = set(raw) - set(SERVICE_DEFAULTS)
+    if unknown:
+        raise BaroError("config", f"[tool.baro.service]에 모르는 설정: {', '.join(sorted(unknown))}",
+                        hint="쓸 수 있는 설정: " + ", ".join(SERVICE_DEFAULTS))
+    s = {**SERVICE_DEFAULTS, **raw}
+    if s["restart"] not in ("always", "on-failure"):
+        raise BaroError("config", '[tool.baro.service] restart는 "always" 또는 "on-failure"입니다.')
+    for k in ("stop_timeout", "health_timeout", "log_days", "log_part_mb", "log_day_mb"):
+        if not isinstance(s[k], int) or isinstance(s[k], bool) or s[k] < 1:
+            raise BaroError("config", f"[tool.baro.service] {k}는 1 이상의 정수여야 합니다.")
+    if s["log_part_mb"] > s["log_day_mb"]:
+        raise BaroError("config", "[tool.baro.service] log_part_mb는 log_day_mb보다 클 수 없습니다.")
+    url = s["health_url"]
+    if url and not re.match(r"^http://(127\.0\.0\.1|localhost)(:\d+)?(/\S*)?$", url):
+        raise BaroError("config", f"[tool.baro.service] health_url은 이 PC 주소여야 합니다: {url}",
+                        hint='예: "http://127.0.0.1:8000/health" (장비가 프록시 없이 직접 확인)')
+    st = s["health_status"]
+    if not (isinstance(st, list) and len(st) == 2 and all(isinstance(x, int) for x in st) and 100 <= st[0] <= st[1] <= 599):
+        raise BaroError("config", "[tool.baro.service] health_status는 [최소, 최대] 상태 코드입니다. 예: [200, 399]")
+    pre = s["pre_start"]
+    if not isinstance(pre, list) or not all(isinstance(x, str) for x in pre):
+        raise BaroError("config", "[tool.baro.service] pre_start는 문자열 목록입니다.",
+                        hint='예: pre_start = ["mysite-manage", "migrate", "--noinput"]')
+    if pre and not (pre[0] in commands or (pre[0] == "-m" and len(pre) > 1)):
+        raise BaroError("config", f'[tool.baro.service] pre_start의 첫 항목 "{pre[0]}"이 [project.scripts]에 없습니다.',
+                        hint='[project.scripts]에 정의한 명령 이름이나 "-m", "<모듈>"로 시작하세요.')
+    return s
