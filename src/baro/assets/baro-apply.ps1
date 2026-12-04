@@ -10,27 +10,31 @@
         baro-apply.cmd rollback -Root C:\apps\vision-hmi [-Version 1.0.0]
         baro-apply.cmd status   -Root C:\apps\vision-hmi
         baro-apply.cmd verify   -Root C:\apps\vision-hmi
+        baro-apply.cmd trust    -Root C:\apps\vision-hmi -Package E:\rotate-2027.trust.json
+        apply·rollback에 -Restart: 실행 중인 GUI 앱에 종료를 요청하고 같은 인자로 새 버전을 띄운다.
 
     앱 루트 레이아웃:
         releases\<ver>\  버전별 번들(설치 후 수정하지 않음)
         current.txt      현재 버전 포인터
         pending.json     전환 중 표시(있으면 다음 실행 때 이전 버전으로 복구)
         launch.cmd       현재 버전 실행(실행 전 미완료 전환 복구)
-        baro\            이 스크립트와 공개키 사본(launch.cmd의 복구용)
+        baro\            이 스크립트와 공개키 사본(launch.cmd의 복구용), trust.json(신뢰 키 목록)
         data\  logs\     업데이트·롤백해도 유지
 
-    공개키: 스크립트 옆 baro-pubkey.b64(CNG ECCPUBLIC blob, `baro apply-kit`이 만든다).
+    신뢰 키: 처음에는 스크립트 옆 baro-pubkey.b64(줄마다 CNG ECCPUBLIC blob 하나, `baro apply-kit`이 만든다).
+    설치 뒤에는 <루트>\baro\trust.json. 키 교체는 지금 믿는 키로 서명한 신뢰 키 변경 문서(`baro trust`)로만 한다.
+    그 문서는 trust 명령으로 적용하거나, 업데이트 패키지 안(baro-trust.json)에 넣어 apply 때 함께 적용한다.
     헬스체크는 포인터를 바꾸기 전에 새 버전 폴더에서 실행한다. 실패하면 적용하지 않는다.
 
     종료 코드:
         0 성공         2 사용법·인자    10 해시 불일치   11 서명 실패      12 다운그레이드
         13 헬스체크 실패(적용 안 함)    14 위험한 zip 항목  15 다른 앱 패키지
-        16 데이터 스키마 하향 거부     17 설치 상태 불일치  20 입출력       30 다른 작업 실행 중
-        40 PowerShell 언어 모드(FullLanguage 아님)
+        16 데이터 스키마 하향 거부     17 설치 상태 불일치  18 신뢰 키 변경 거부
+        20 입출력       30 다른 작업 실행 중   40 PowerShell 언어 모드(FullLanguage 아님)
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('install', 'apply', 'rollback', 'recover', 'status', 'verify')]
+    [ValidateSet('install', 'apply', 'rollback', 'recover', 'status', 'verify', 'trust')]
     [string]$Action,
     [string]$Root,
     [string]$Package,
@@ -38,12 +42,14 @@ param(
     [string]$PubKeyFile,
     [int]$Keep = 3,
     [int]$HealthTimeoutSec = 120,
+    [switch]$Restart,
+    [int]$RestartTimeoutSec = 30,
     [switch]$Force,
     [switch]$Json
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.1.2'
+$ScriptVersion = '0.1.3'
 if ($Json) {
     # 기계가 읽는 출력은 UTF-8로 고정(PowerShell 5.1 기본은 콘솔 코드 페이지, 예: CP949)
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -64,6 +70,9 @@ $Releases = Join-Path $Root 'releases'
 $CurrentFile = Join-Path $Root 'current.txt'
 $PendingFile = Join-Path $Root 'pending.json'
 $LockFile = Join-Path $Root 'baro.lock'
+$TrustFile = Join-Path $Root 'baro\trust.json'
+$TrustEntry = 'baro-trust.json'   # 업데이트 패키지 안의 신뢰 키 변경 문서(매니페스트 밖, 자체 서명)
+$script:Trust = $null
 $LogDir = Join-Path $Root 'logs'
 $VersionPattern = '^\d+(\.\d+){1,3}$'
 $ModulePattern = '^[A-Za-z_][A-Za-z0-9_.]*$'
@@ -175,20 +184,130 @@ function Read-Current {
     try { $r = New-Object IO.StreamReader($fs); return $r.ReadToEnd().Trim() } finally { $fs.Dispose() }
 }
 
-function Test-Signature([byte[]]$Data, [string]$SigB64) {
+function Get-BytesSha256Hex([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function ConvertFrom-KeyBlob([string]$B64) {
+    # 공개키 blob(base64) → @{ id; key }. 키 ID = blob sha256 앞 16자(`baro keygen`·`baro trust`와 같은 규칙)
+    try { $b = [Convert]::FromBase64String($B64.Trim()) } catch { return $null }
+    if ($b.Length -ne 72 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne 'ECS1') { return $null }
+    return @{ id = (Get-BytesSha256Hex $b).Substring(0, 16); key = $B64.Trim() }
+}
+
+function Read-TrustStore {
+    if (Test-Path -LiteralPath $TrustFile) {
+        $t = ConvertFrom-JsonBytes ([IO.File]::ReadAllBytes($TrustFile))
+        return @{ seq = [long](Get-Field $t 'seq' 0); last = [string](Get-Field $t 'last' '')
+            keys = @(Get-Field $t 'keys' @() | ForEach-Object { @{ id = [string]$_['id']; key = [string]$_['key'] } })
+            revoked = @(Get-Field $t 'revoked' @() | ForEach-Object { @{ id = [string]$_['id']; key = [string]$_['key'] } })
+            source = 'trust.json' }
+    }
     if (-not (Test-Path -LiteralPath $PubKeyFile)) {
         Complete-Action 11 "공개키 파일이 없습니다: $PubKeyFile (baro apply-kit으로 만든 키트를 쓰세요)"
     }
+    $keys = @()
+    foreach ($line in [IO.File]::ReadAllLines($PubKeyFile)) {
+        if (-not $line.Trim()) { continue }
+        $k = ConvertFrom-KeyBlob $line
+        if (-not $k) { Complete-Action 11 "공개키 파일 형식이 잘못됐습니다: $PubKeyFile" }
+        if (-not ($keys | Where-Object { $_.id -eq $k.id })) { $keys += $k }
+    }
+    if ($keys.Count -eq 0) { Complete-Action 11 "공개키 파일이 비어 있습니다: $PubKeyFile" }
+    return @{ seq = 0; last = ''; keys = $keys; revoked = @(); source = 'kit' }
+}
+
+function Get-Trust { if (-not $script:Trust) { $script:Trust = Read-TrustStore }; return $script:Trust }
+
+function Save-TrustStore($T) {
+    $dir = Split-Path -Parent $TrustFile
+    if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $doc = [ordered]@{ schema_version = 1; seq = $T.seq; last = $T.last
+        keys = @($T.keys | ForEach-Object { [ordered]@{ id = $_.id; key = $_.key } })
+        revoked = @($T.revoked | ForEach-Object { [ordered]@{ id = $_.id; key = $_.key } }) }
+    Set-FileAtomic $TrustFile (ConvertTo-Json -InputObject $doc -Depth 5)
+    $T.source = 'trust.json'
+    $script:Trust = $T
+}
+
+function Test-SignatureWith([string]$KeyB64, [byte[]]$Data, [string]$SigB64) {
     try {
-        $blob = [Convert]::FromBase64String(([IO.File]::ReadAllText($PubKeyFile)).Trim())
+        $blob = [Convert]::FromBase64String($KeyB64)
         $sig = [Convert]::FromBase64String($SigB64.Trim())
     } catch { return $false }
+    if ($sig.Length -ne 64) { return $false }
     $key = [Security.Cryptography.CngKey]::Import($blob, [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
     $ecdsa = New-Object Security.Cryptography.ECDsaCng($key)
     try {
         $ecdsa.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
         return $ecdsa.VerifyData($Data, $sig)
     } finally { $ecdsa.Dispose(); $key.Dispose() }
+}
+
+function Find-Signer([byte[]]$Data, [string]$SigB64) {
+    # 서명을 검증한 신뢰 키의 ID. 없으면 $null
+    foreach ($k in (Get-Trust).keys) { if (Test-SignatureWith $k.key $Data $SigB64) { return $k.id } }
+    return $null
+}
+
+function Find-RevokedSigner([byte[]]$Data, [string]$SigB64) {
+    foreach ($k in (Get-Trust).revoked) { if (Test-SignatureWith $k.key $Data $SigB64) { return $k.id } }
+    return $null
+}
+
+function Get-SignatureFailure([byte[]]$Data, [string]$SigB64, [string]$What) {
+    $rev = Find-RevokedSigner $Data $SigB64
+    if ($rev) { return "$What 폐기된 키($rev)로 서명돼 있습니다." }
+    return "$What 이 장비가 믿는 키로 서명되지 않았습니다(신뢰 키: $(((Get-Trust).keys | ForEach-Object id) -join ', '))."
+}
+
+function Invoke-TrustStatement([byte[]]$EnvBytes, [string]$AppId, [bool]$Strict) {
+    # 신뢰 키 변경 문서를 검증하고 적용한다. 반환: 결과 설명. 거부하면 Complete-Action으로 종료.
+    # $Strict가 아니면(패키지에 들어 있는 문서) 이미 지난 순번은 경고만 하고 넘어간다.
+    try {
+        $envl = ConvertFrom-JsonBytes $EnvBytes
+        $payload = [Convert]::FromBase64String([string](Get-Field $envl 'payload' ''))
+        $sig = [string](Get-Field $envl 'signature' '')
+    } catch { Complete-Action 18 "신뢰 키 변경 문서 형식이 잘못됐습니다: $($_.Exception.Message)" }
+    if ([string](Get-Field $envl 'type' '') -ne 'baro-trust') { Complete-Action 18 '신뢰 키 변경 문서가 아닙니다(type).' }
+    $signer = Find-Signer $payload $sig
+    if (-not $signer) { Complete-Action 11 (Get-SignatureFailure $payload $sig '신뢰 키 변경 문서가') }
+    $st = ConvertFrom-JsonBytes $payload
+    if ([string](Get-Field $st 'type' '') -ne 'baro-trust' -or [int](Get-Field $st 'schema_version' 0) -ne 1) {
+        Complete-Action 18 '신뢰 키 변경 문서의 형식 버전을 지원하지 않습니다.'
+    }
+    $scope = [string](Get-Field $st 'app_id' '')
+    if ($scope -ne '*' -and $AppId -and $scope -ne $AppId) { Complete-Action 18 "다른 앱용 신뢰 키 변경 문서입니다(문서: $scope, 앱: $AppId)." }
+    $T = Get-Trust
+    $seq = [long](Get-Field $st 'seq' 0)
+    $pSha = Get-BytesSha256Hex $payload
+    if ($seq -le $T.seq) {
+        if ($seq -eq $T.seq -and $pSha -eq $T.last) { return "신뢰 키 변경 seq $seq 은 이미 적용돼 있습니다." }
+        $msg = "지난 신뢰 키 변경 문서입니다(seq $seq, 장비 seq $($T.seq)). 적용하지 않았습니다."
+        if ($Strict) { Complete-Action 18 $msg }
+        Add-Warning $msg
+        return $msg
+    }
+    $keys = [Collections.ArrayList]@($T.keys)
+    $revoked = [Collections.ArrayList]@($T.revoked)
+    $added = @(); $removed = @()
+    foreach ($a in @(Get-Field $st 'add' @())) {
+        $k = ConvertFrom-KeyBlob ([string](Get-Field $a 'key' ''))
+        if (-not $k -or $k.id -ne [string](Get-Field $a 'id' '')) { Complete-Action 18 '추가할 키의 형식 또는 ID가 잘못됐습니다.' }
+        if ($revoked | Where-Object { $_.id -eq $k.id }) { Complete-Action 18 "폐기된 키($($k.id))는 다시 추가할 수 없습니다." }
+        if (-not ($keys | Where-Object { $_.id -eq $k.id })) { [void]$keys.Add($k); $added += $k.id }
+    }
+    foreach ($rid in @(Get-Field $st 'revoke' @())) {
+        $hit = $keys | Where-Object { $_.id -eq [string]$rid } | Select-Object -First 1
+        if ($hit) { $keys.Remove($hit); [void]$revoked.Add($hit); $removed += $hit.id }
+        elseif (-not ($revoked | Where-Object { $_.id -eq [string]$rid })) { Add-Warning "폐기 대상 키 $rid 는 이 장비에 없습니다." }
+    }
+    if ($keys.Count -eq 0) { Complete-Action 18 '모든 신뢰 키를 폐기하는 변경은 거부합니다(장비가 어떤 업데이트도 받을 수 없게 됨).' }
+    Save-TrustStore @{ seq = $seq; last = $pSha; keys = @($keys); revoked = @($revoked) }
+    $Result['trust_change'] = [ordered]@{ seq = $seq; signer = $signer; added = $added; revoked = $removed }
+    return "신뢰 키 변경 seq $seq 적용(서명 $signer, 추가 [$($added -join ', ')], 폐기 [$($removed -join ', ')])."
 }
 
 function Test-SafeEntry([string]$Name) {
@@ -244,7 +363,11 @@ function Test-ReleaseIntegrity([string]$Dir) {
     $sPath = Join-Path $Dir 'manifest.sig'
     if (-not (Test-Path -LiteralPath $mPath) -or -not (Test-Path -LiteralPath $sPath)) { return 11 }
     $mBytes = [IO.File]::ReadAllBytes($mPath)
-    if (-not (Test-Signature $mBytes ([IO.File]::ReadAllText($sPath)))) { return 11 }
+    $sig = [IO.File]::ReadAllText($sPath)
+    if (-not (Find-Signer $mBytes $sig)) {
+        $script:IntegrityNote = Get-SignatureFailure $mBytes $sig '매니페스트가'
+        return 11
+    }
     $m = ConvertFrom-JsonBytes $mBytes
     foreach ($rel in $m['files'].Keys) {
         $p = Join-Path $Dir ($rel -replace '/', '\')
@@ -256,22 +379,38 @@ function Test-ReleaseIntegrity([string]$Dir) {
 
 # ---------------------------------------------------------------- 패키지
 
-function Open-VerifiedPackage {
+function Read-ZipEntryBytes($Zip, [string]$Name) {
+    $e = $Zip.GetEntry($Name)
+    if (-not $e) { return $null }
+    $ms = New-Object IO.MemoryStream; $s = $e.Open(); try { $s.CopyTo($ms) } finally { $s.Dispose() }
+    return , $ms.ToArray()
+}
+
+function Open-VerifiedPackage([string]$InstalledAppId) {
     # 서명·항목·버전 검사를 통과한 패키지 정보를 돌려준다. 실패하면 Complete-Action으로 종료.
     if (-not $Package) { Complete-Action 2 '-Package(업데이트 zip)가 필요합니다.' }
     if (-not (Test-Path -LiteralPath $Package)) { Complete-Action 2 "패키지가 없습니다: $Package" }
     $zip = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($Package))
-    $mEntry = $zip.GetEntry('manifest.json'); $sEntry = $zip.GetEntry('manifest.sig')
-    if (-not $mEntry -or -not $sEntry) { $zip.Dispose(); Complete-Action 11 '패키지에 manifest.json 또는 manifest.sig가 없습니다(서명되지 않은 패키지).' }
-    $ms = New-Object IO.MemoryStream; $s = $mEntry.Open(); $s.CopyTo($ms); $s.Dispose(); $mBytes = $ms.ToArray()
-    $ms = New-Object IO.MemoryStream; $s = $sEntry.Open(); $s.CopyTo($ms); $s.Dispose(); $sig = [Text.Encoding]::ASCII.GetString($ms.ToArray())
-    if (-not (Test-Signature $mBytes $sig)) { $zip.Dispose(); Complete-Action 11 '서명 검증 실패: 이 장비의 공개키로 서명된 패키지가 아닙니다.' }
+    $mBytes = Read-ZipEntryBytes $zip 'manifest.json'
+    $sBytes = Read-ZipEntryBytes $zip 'manifest.sig'
+    if (-not $mBytes -or -not $sBytes) { $zip.Dispose(); Complete-Action 11 '패키지에 manifest.json 또는 manifest.sig가 없습니다(서명되지 않은 패키지).' }
+    $sig = [Text.Encoding]::ASCII.GetString($sBytes)
+    # 패키지에 신뢰 키 변경 문서가 있으면 먼저 적용한다(새 키로 서명한 패키지를 이 한 번으로 받을 수 있게).
+    $tBytes = Read-ZipEntryBytes $zip $TrustEntry
+    if ($tBytes) {
+        $ctxApp = $InstalledAppId
+        if (-not $ctxApp) { try { $ctxApp = [string](Get-Field (ConvertFrom-JsonBytes $mBytes) 'app_id' '') } catch { } }
+        Add-Warning (Invoke-TrustStatement $tBytes $ctxApp $false)
+    }
+    $signer = Find-Signer $mBytes $sig
+    if (-not $signer) { $msg = Get-SignatureFailure $mBytes $sig '패키지가'; $zip.Dispose(); Complete-Action 11 "서명 검증 실패: $msg" }
+    $Result['signer'] = $signer
     $m = ConvertFrom-JsonBytes $mBytes
     $ver = [string](Get-Field $m 'version' '')
     if ($ver -notmatch $VersionPattern) { $zip.Dispose(); Complete-Action 2 "패키지 버전 형식이 잘못됐습니다: $ver" }
     $files = $m['files']
     foreach ($e in $zip.Entries) {
-        if ($e.FullName -eq 'manifest.json' -or $e.FullName -eq 'manifest.sig') { continue }
+        if ($e.FullName -eq 'manifest.json' -or $e.FullName -eq 'manifest.sig' -or $e.FullName -eq $TrustEntry) { continue }
         if ($e.FullName.EndsWith('/')) { continue }
         if (-not (Test-SafeEntry $e.FullName)) { $zip.Dispose(); Complete-Action 14 "위험한 zip 항목: $($e.FullName)" }
         if (-not $files.ContainsKey($e.FullName)) { $zip.Dispose(); Complete-Action 14 "매니페스트에 없는 zip 항목: $($e.FullName)" }
@@ -421,13 +560,87 @@ function Write-RootLauncher {
     foreach ($d in 'data', 'logs') { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
 }
 
+# ---------------------------------------------------------------- 재시작(-Restart)
+
+function Get-AppProcesses([string]$Ver, [switch]$Except) {
+    # releases\<ver>\runtime\으로 실행 중인 python 프로세스. -Except면 그 버전을 뺀 모든 버전
+    # (재시작하지 않고 남아 있던 더 오래된 버전도 잡기 위해). 다른 사용자 프로세스는 경로를 못 읽어 빠진다.
+    $base = (Join-Path $Releases '').ToLowerInvariant()
+    $rt = (Join-Path $Releases "$Ver\runtime\").ToLowerInvariant()
+    return @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $p = "$($_.ExecutablePath)".ToLowerInvariant()
+            if ($Except) { $p.StartsWith($base) -and $p.Contains('\runtime\') -and -not $p.StartsWith($rt) } else { $p.StartsWith($rt) }
+        })
+}
+
+function Get-LaunchArgs([string]$CommandLine) {
+    # "...\pythonw.exe" -B "...\app\__baro_main__.py" --인자 → 앱 인자 부분
+    if ($CommandLine -match '__baro_main__\.py"?\s*(.*)$') { return $Matches[1].Trim() }
+    return ''
+}
+
+function Restart-App([string]$NewVer) {
+    # 새 버전이 아닌 버전으로 실행 중인 GUI 앱에 종료를 요청(WM_CLOSE)하고, 다 끝나면 같은 인자로 새 버전을 띄운다.
+    # 강제 종료는 하지 않는다: 창이 없거나, 다른 세션이거나, 시간 안에 안 끝나면 경고만 남긴다.
+    $info = [ordered]@{ running = 0; closed = 0; started = @() }
+    $Result['restart'] = $info
+    $procs = @(Get-AppProcesses $NewVer -Except)   # 하나만 나오면 CIM 객체의 .Count가 $null이라 배열로 고정
+    $info.running = $procs.Count
+    if ($procs.Count -eq 0) { return '실행 중인 앱이 없어 새로 띄우지 않았습니다.' }
+    $ids = @($procs | ForEach-Object ProcessId)
+    $mains = @($procs | Where-Object { $ids -notcontains $_.ParentProcessId })
+    $mySession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $other = @($mains | Where-Object { $_.SessionId -ne $mySession })
+    if ($other.Count) {
+        Add-Warning "다른 Windows 세션에서 실행 중이라 재시작하지 않았습니다(PID $(($other | ForEach-Object ProcessId) -join ', ')). 그 세션에서 앱을 다시 시작해야 새 버전이 됩니다."
+        return '재시작하지 않음(다른 세션).'
+    }
+    $toStart = @()
+    foreach ($m in $mains) {
+        $p = Get-Process -Id $m.ProcessId -ErrorAction SilentlyContinue
+        if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero -and $p.CloseMainWindow()) {
+            $info.closed++
+            $toStart += , (Get-LaunchArgs ([string]$m.CommandLine))
+        } else {
+            Add-Warning "창이 없는 프로세스(PID $($m.ProcessId))는 자동으로 끄지 않습니다. 직접 재시작해야 새 버전이 됩니다."
+        }
+    }
+    if ($toStart.Count -eq 0) { return '재시작하지 않음(종료 요청을 받을 창 없음).' }
+    $deadline = (Get-Date).AddSeconds($RestartTimeoutSec)
+    do {
+        $alive = @($ids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        if ($alive.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+    if ($alive.Count) {
+        Add-Warning "종료 요청 후 $RestartTimeoutSec 초 안에 끝나지 않아 새 버전을 띄우지 않았습니다(PID $($alive -join ', ')). 앱을 닫으면 다음 실행부터 새 버전입니다."
+        return '재시작하지 않음(종료 대기 시간 초과).'
+    }
+    $launch = Join-Path $Root 'launch.cmd'
+    foreach ($a in $toStart) {
+        $sp = @{ FilePath = $launch; WorkingDirectory = $Root; WindowStyle = 'Hidden' }
+        if ($a) { $sp.ArgumentList = $a }
+        Start-Process @sp
+    }
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        $new = @(Get-AppProcesses $NewVer)
+        if ($new.Count -ge $toStart.Count) { break }
+        Start-Sleep -Milliseconds 300
+    } while ((Get-Date) -lt $deadline)
+    $info.started = @($new | ForEach-Object ProcessId)
+    if ($new.Count -eq 0) { Add-Warning '새 버전을 띄웠지만 20초 안에 프로세스를 확인하지 못했습니다. 앱 로그를 확인하세요.' }
+    return "앱 재시작: $($info.closed)개 종료 → 새 버전 $($new.Count)개 실행(PID $($info.started -join ', '))."
+}
+
 # ---------------------------------------------------------------- 동작
 
 function Invoke-Install {
     $lock = Open-Lock
     if (Read-Current) { Complete-Action 17 "이미 설치돼 있습니다(현재 $(Read-Current)). 업데이트는 apply를 쓰세요." }
     [void](Invoke-Recover)
-    $pkg = Open-VerifiedPackage
+    $pkg = Open-VerifiedPackage ''
     $Result.to = $pkg.Version
     Test-PathLengths $pkg
     $staging = Expand-Staging $pkg
@@ -437,6 +650,7 @@ function Invoke-Install {
     [void](Install-Staging $staging $pkg.Version)
     Set-FileAtomic $CurrentFile $pkg.Version
     Write-RootLauncher
+    if ((Get-Trust).source -eq 'kit') { Save-TrustStore (Get-Trust) }   # 이후로는 <루트>\baro\trust.json이 기준
     $lock.Dispose()
     Complete-Action 0 "설치 완료: $($pkg.AppId) $($pkg.Version) ($($hc.detail)). 실행: $(Join-Path $Root 'launch.cmd')"
 }
@@ -448,9 +662,9 @@ function Invoke-Apply {
     if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다. 처음에는 install을 쓰세요.' }
     $Result.from = $cur
     $curM = Read-Manifest (Join-Path $Releases $cur)
-    $pkg = Open-VerifiedPackage
-    $Result.to = $pkg.Version
     $curApp = [string](Get-Field $curM 'app_id' '')
+    $pkg = Open-VerifiedPackage $curApp
+    $Result.to = $pkg.Version
     if ($curApp -and $pkg.AppId -ne $curApp) { $pkg.Zip.Dispose(); Complete-Action 15 "다른 앱의 패키지입니다(설치: $curApp, 패키지: $($pkg.AppId))." }
     if ([version]$pkg.Version -le [version]$cur) {
         $pkg.Zip.Dispose(); Complete-Action 12 "다운그레이드 거부: 현재 $cur, 패키지 $($pkg.Version). 이전 버전으로 가려면 rollback을 쓰세요."
@@ -467,9 +681,11 @@ function Invoke-Apply {
     if (-not $hc.ok) { Remove-Item -LiteralPath $staging -Recurse -Force; Complete-Action 13 "헬스체크 실패로 적용하지 않았습니다(현재 $cur 유지). $($hc.detail)" }
     [void](Install-Staging $staging $pkg.Version)
     Switch-Current $cur $pkg.Version
+    $tail = '실행 중인 앱은 재시작해야 새 버전으로 바뀝니다(-Restart로 자동 재시작).'
+    if ($Restart) { $tail = Restart-App $pkg.Version }   # 이전 버전 폴더 정리 전에(실행 중이면 지워지지 않으므로)
     Remove-OldReleases @($pkg.Version, $cur)
     $lock.Dispose()
-    Complete-Action 0 "적용 완료: $cur → $($pkg.Version) ($($hc.detail)). 실행 중인 앱은 재시작해야 새 버전으로 바뀝니다."
+    Complete-Action 0 "적용 완료: $cur → $($pkg.Version) ($($hc.detail)). $tail"
 }
 
 function Invoke-Rollback {
@@ -493,11 +709,28 @@ function Invoke-Rollback {
     if ($tgtSchema -lt $curSchema -and -not $Force) {
         Complete-Action 16 "데이터 스키마가 낮아져 롤백을 막았습니다($curSchema → $tgtSchema). 데이터를 직접 확인한 뒤 -Force로 실행하세요."
     }
+    $script:IntegrityNote = ''
     $integrity = Test-ReleaseIntegrity $target.Path
+    if ($integrity -eq 11) { Complete-Action 11 "롤백 대상 $($target.Version)의 서명을 받아들일 수 없어 롤백하지 않았습니다. $script:IntegrityNote" }
     if ($integrity -ne 0) { Complete-Action $integrity "롤백 대상 $($target.Version)의 무결성 검사 실패(손상·변조). 롤백하지 않았습니다." }
     Switch-Current $cur $target.Version
+    $tail = '실행 중인 앱은 재시작해야 바뀝니다(-Restart로 자동 재시작).'
+    if ($Restart) { $tail = Restart-App $target.Version }
     $lock.Dispose()
-    Complete-Action 0 "롤백 완료: $cur → $($target.Version). 실행 중인 앱은 재시작해야 바뀝니다."
+    Complete-Action 0 "롤백 완료: $cur → $($target.Version). $tail"
+}
+
+function Invoke-TrustAction {
+    if (-not $Package) { Complete-Action 2 '-Package(신뢰 키 변경 문서 .trust.json)가 필요합니다.' }
+    if (-not (Test-Path -LiteralPath $Package)) { Complete-Action 2 "파일이 없습니다: $Package" }
+    $lock = Open-Lock
+    $cur = Read-Current
+    $app = if ($cur) { [string](Get-Field (Read-Manifest (Join-Path $Releases $cur)) 'app_id' '') } else { '' }
+    $msg = Invoke-TrustStatement ([IO.File]::ReadAllBytes([IO.Path]::GetFullPath($Package))) $app $true
+    if ((Get-Trust).source -eq 'kit') { Save-TrustStore (Get-Trust) }
+    $lock.Dispose()
+    $Result['trusted_keys'] = @((Get-Trust).keys | ForEach-Object id)
+    Complete-Action 0 $msg
 }
 
 function Invoke-RecoverAction {
@@ -521,12 +754,20 @@ function Invoke-Status {
     $Result['pending'] = (Test-Path -LiteralPath $PendingFile)
     $Result['language_mode'] = [string]$ExecutionContext.SessionState.LanguageMode
     $Result['powershell'] = $PSVersionTable.PSVersion.ToString()
-    $Result['pubkey'] = (Test-Path -LiteralPath $PubKeyFile)
+    $Result['pubkey'] = (Test-Path -LiteralPath $PubKeyFile) -or (Test-Path -LiteralPath $TrustFile)
     $Result['script_version'] = $ScriptVersion
+    if ($Result['pubkey']) {
+        $T = Get-Trust
+        $Result['trust'] = [ordered]@{ source = $T.source; seq = $T.seq
+            keys = @($T.keys | ForEach-Object id); revoked = @($T.revoked | ForEach-Object id) }
+    }
     if (-not $Json) {
         Write-Host "앱 루트: $Root"
         Write-Host "현재 버전: $(if ($cur) { $cur } else { '(설치 안 됨)' })$(if ($Result['pending']) { '  (미완료 전환 있음: recover 필요)' })"
         foreach ($r in $rels) { Write-Host ("  {0} {1,-10} app={2} schema={3}" -f $(if ($r.current) { '*' } else { ' ' }), $r.version, $r.app_id, $r.data_schema) }
+        if ($Result['trust']) {
+            Write-Host "신뢰 키($($Result.trust.source), seq $($Result.trust.seq)): $($Result.trust.keys -join ', ')$(if ($Result.trust.revoked.Count) { "  / 폐기: $($Result.trust.revoked -join ', ')" })"
+        }
         Write-Host "PowerShell $($Result['powershell']) / $($Result['language_mode']) / 공개키 $(if ($Result['pubkey']) { '있음' } else { '없음' }) / 스크립트 $ScriptVersion"
         exit 0
     }
@@ -537,11 +778,12 @@ function Invoke-Verify {
     $cur = Read-Current
     if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다.' }
     $Result.to = $cur
+    $script:IntegrityNote = ''
     $code = Test-ReleaseIntegrity (Join-Path $Releases $cur)
     switch ($code) {
         0 { Complete-Action 0 "verify OK: $cur (서명·파일 해시 일치)" }
         10 { Complete-Action 10 "verify 실패: $cur 의 파일이 매니페스트와 다릅니다(손상·변조·자기 쓰기)." }
-        default { Complete-Action 11 "verify 실패: $cur 의 매니페스트 서명이 유효하지 않습니다." }
+        default { Complete-Action 11 "verify 실패: $cur 의 매니페스트 서명을 받아들일 수 없습니다. $script:IntegrityNote" }
     }
 }
 
@@ -553,6 +795,7 @@ try {
         'recover' { Invoke-RecoverAction }
         'status' { Invoke-Status }
         'verify' { Invoke-Verify }
+        'trust' { Invoke-TrustAction }
     }
 } catch {
     Complete-Action 20 "입출력 오류: $($_.Exception.GetType().Name): $($_.Exception.Message)"

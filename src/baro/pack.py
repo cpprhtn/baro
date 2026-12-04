@@ -10,14 +10,15 @@ import json
 import zipfile
 from pathlib import Path
 
-from . import manifest, signing
+from . import manifest, signing, trust
 from .errors import BaroError
 from .util import sha256_file
 
 _FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
 
-def pack(bundle: Path, out_dir: Path | None = None, pubkey: Path | None = None) -> dict:
+def pack(bundle: Path, out_dir: Path | None = None, pubkey: Path | None = None,
+         trust_file: Path | None = None) -> dict:
     bundle = bundle.resolve()
     mpath, spath = bundle / "manifest.json", bundle / "manifest.sig"
     if not mpath.exists():
@@ -33,6 +34,11 @@ def pack(bundle: Path, out_dir: Path | None = None, pubkey: Path | None = None) 
         raise BaroError("verify", "번들이 매니페스트와 다릅니다(빌드 후 수정됨).",
                         detail=json.dumps({k: v[k][:10] for k in ("missing", "changed", "extra")}, ensure_ascii=False))
     m = json.loads(mbytes)
+    stmt = None
+    if trust_file:
+        stmt = trust.read_statement(trust_file)   # 자체 서명 확인. 장비가 그 서명 키를 믿는지는 장비가 판단
+        if stmt["app_id"] not in ("*", m["app_id"]):
+            raise BaroError("usage", f"다른 앱용 신뢰 키 변경 문서입니다(문서: {stmt['app_id']}, 번들: {m['app_id']}).")
     out_dir = (out_dir or bundle.parent).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     zpath = out_dir / f"{m['app_id']}-{m['version']}.zip"
@@ -45,8 +51,15 @@ def pack(bundle: Path, out_dir: Path | None = None, pubkey: Path | None = None) 
             with open(bundle / name, "rb") as src, z.open(info, "w") as dst:
                 while chunk := src.read(1 << 20):
                     dst.write(chunk)
+        if trust_file:   # 매니페스트 밖의 자체 서명 문서. 장비가 apply 때 먼저 적용한다
+            info = zipfile.ZipInfo(trust.ENTRY_NAME, date_time=_FIXED_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            z.writestr(info, trust_file.read_bytes())
     tmp.replace(zpath)
     digest = sha256_file(zpath)
     (out_dir / f"{zpath.name}.sha256").write_text(f"{digest}  {zpath.name}\n", encoding="ascii")
     return {"package": str(zpath), "sha256": digest, "app_id": m["app_id"], "version": m["version"],
-            "files": len(m["files"]), "size_mb": round(zpath.stat().st_size / 2**20, 1)}
+            "files": len(m["files"]), "size_mb": round(zpath.stat().st_size / 2**20, 1),
+            "trust": ({k: stmt[k] for k in ("signer", "seq", "app_id")} | {"add": [a["id"] for a in stmt["add"]],
+                                                                          "revoke": stmt["revoke"]}) if stmt else None}

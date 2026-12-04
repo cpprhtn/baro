@@ -78,18 +78,23 @@ def cmd_verify(args) -> int:
 
 def cmd_pack(args) -> int:
     from .pack import pack
-    r = pack(Path(args.bundle), Path(args.out) if args.out else None, Path(args.pubkey) if args.pubkey else None)
-    _out(args, r, [f"패키지: {r['package']}", f"  {r['app_id']} {r['version']}, 파일 {r['files']}개, {r['size_mb']}MB",
-                   f"  sha256 {r['sha256']}"])
+    r = pack(Path(args.bundle), Path(args.out) if args.out else None, Path(args.pubkey) if args.pubkey else None,
+             trust_file=Path(args.trust) if args.trust else None)
+    human = [f"패키지: {r['package']}", f"  {r['app_id']} {r['version']}, 파일 {r['files']}개, {r['size_mb']}MB",
+             f"  sha256 {r['sha256']}"]
+    if r["trust"]:
+        t = r["trust"]
+        human.append(f"  신뢰 키 변경 문서 포함: seq {t['seq']}, 서명 {t['signer']}, 추가 {t['add']}, 폐기 {t['revoke']}")
+    _out(args, r, human)
     return 0
 
 
 def cmd_apply_kit(args) -> int:
     from .applykit import make_kit
-    r = make_kit(Path(args.pubkey), Path(args.out), cert_thumbprint=args.cert_thumbprint,
+    r = make_kit([Path(p) for p in args.pubkey], Path(args.out), cert_thumbprint=args.cert_thumbprint,
                  timestamp_url=args.timestamp_url)
     _out(args, r, [f"apply 키트: {r['kit']}", f"  파일: {', '.join(r['files'])}",
-                   f"  공개키 sha256: {r['pubkey_sha256']}", f"  스크립트 서명: {r['script_signature']}",
+                   f"  신뢰 키 ID: {', '.join(r['key_ids'])}", f"  스크립트 서명: {r['script_signature']}",
                    "  이 폴더를 장비의 신뢰할 수 있는 위치에 한 번 복사하세요. 사용법은 README.txt."])
     return 0
 
@@ -97,7 +102,20 @@ def cmd_apply_kit(args) -> int:
 def cmd_keygen(args) -> int:
     r = signing.keygen(Path(args.out), args.name)
     _out(args, r, [f"개인키: {r['private_key']}  ← 사람이 보관(하드웨어 토큰 권장). 저장소·AI 도구에 넣지 마세요.",
-                   f"공개키(PEM): {r['public_pem']}", f"공개키(CNG blob, PowerShell apply용): {r['public_cng_blob']}"])
+                   f"공개키(PEM): {r['public_pem']}", f"공개키(CNG blob, PowerShell apply용): {r['public_cng_blob']}",
+                   f"키 ID: {r['key_id']}"])
+    return 0
+
+
+def cmd_trust(args) -> int:
+    from .trust import make_statement
+    r = make_statement(Path(args.sign_key), Path(args.out), add=[Path(p) for p in args.add or []],
+                       revoke=args.revoke or [], app_id=args.app_id, seq=args.seq, note=args.note or "")
+    _out(args, r, [f"신뢰 키 변경 문서: {r['file']}",
+                   f"  서명 키 {r['signer']}, seq {r['seq']}, 대상 앱 {r['app_id']}",
+                   f"  추가 {r['add'] or '-'} / 폐기 {r['revoke'] or '-'}",
+                   "  장비 적용: baro-apply.cmd trust -Root <앱 루트> -Package <이 파일>",
+                   "  또는 다음 업데이트에 넣기: baro pack <번들> --trust <이 파일>"])
     return 0
 
 
@@ -128,10 +146,12 @@ def main(argv: list[str] | None = None) -> int:
     pk.add_argument("bundle")
     pk.add_argument("--out", help="출력 폴더(기본: 번들 옆)")
     pk.add_argument("--pubkey", help="공개키 PEM. 주면 서명이 맞는지 먼저 확인")
+    pk.add_argument("--trust", help="함께 넣을 신뢰 키 변경 문서(baro trust 결과). 장비가 apply 때 먼저 적용")
     pk.set_defaults(func=cmd_pack)
 
     ak = sub.add_parser("apply-kit", help="장비에 한 번 설치할 apply 키트(스크립트 + 공개키) 생성")
-    ak.add_argument("--pubkey", required=True, help="장비가 믿을 공개키 PEM(baro keygen의 .pub.pem)")
+    ak.add_argument("--pubkey", required=True, action="append",
+                    help="장비가 믿을 공개키 PEM(baro keygen의 .pub.pem). 여러 번 지정 가능(평소 키 + 오프라인 예비 키 권장)")
     ak.add_argument("--out", required=True, help="출력 폴더(비어 있어야 함)")
     ak.add_argument("--cert-thumbprint", help="apply 스크립트에 Authenticode 서명할 코드 서명 인증서 지문")
     ak.add_argument("--timestamp-url", help="Authenticode 타임스탬프 서버 URL")
@@ -142,7 +162,17 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("--name", default="baro-release")
     k.set_defaults(func=cmd_keygen)
 
-    for p in (b, v, pk, ak, k):
+    t = sub.add_parser("trust", help="신뢰 키 변경 문서(키 추가·폐기) 생성. 장비가 지금 믿는 키로 서명")
+    t.add_argument("--sign-key", required=True, help="장비가 지금 믿는 키의 개인키 PEM")
+    t.add_argument("--add", action="append", help="추가할 공개키 .pub.pem (여러 번 가능)")
+    t.add_argument("--revoke", action="append", help="폐기할 키: .pub.pem 경로 또는 16자리 키 ID (여러 번 가능)")
+    t.add_argument("--app-id", default="*", help="적용 대상 앱 ID(기본 *: 이 키를 믿는 모든 앱 루트)")
+    t.add_argument("--seq", type=int, help="순번(장비에 적용된 값보다 커야 함). 기본: 현재 Unix 시각")
+    t.add_argument("--note", help="사람이 읽을 메모(예: 2027 정기 교체)")
+    t.add_argument("--out", required=True, help="출력 파일(.trust.json)")
+    t.set_defaults(func=cmd_trust)
+
+    for p in (b, v, pk, ak, k, t):
         p.add_argument("--json", action="store_true", help="기계가 읽는 JSON 출력")
     args = ap.parse_args(argv)
     try:

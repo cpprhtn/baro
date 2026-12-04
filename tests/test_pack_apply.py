@@ -78,7 +78,8 @@ def test_apply_kit_contents(tmp_path, keys):
     kit = Path(r["kit"])
     assert r["files"] == ["README.txt", "baro-apply.cmd", "baro-apply.ps1", "baro-pubkey.b64"]
     assert kit.joinpath("baro-apply.ps1").read_bytes()[:3] == b"\xef\xbb\xbf"  # PS 5.1용 BOM
-    assert kit.joinpath("baro-pubkey.b64").read_text() == Path(keys["public_cng_blob"]).read_text()
+    assert kit.joinpath("baro-pubkey.b64").read_text().split() == [Path(keys["public_cng_blob"]).read_text()]
+    assert r["key_ids"] == [keys["key_id"]]
     with pytest.raises(BaroError):
         make_kit(Path(keys["public_pem"]), kit)  # 기존 키트를 덮어쓰지 않는다
 

@@ -27,20 +27,24 @@ _CMD = (
 _README = """baro apply 키트
 
 이 폴더를 장비의 신뢰할 수 있는 위치(예: C:\\baro-kit)에 한 번 복사한다.
-baro-pubkey.b64는 이 장비가 받아들일 업데이트의 서명 공개키다. 바꾸지 않는다.
+baro-pubkey.b64는 이 장비가 처음 믿을 업데이트 서명 공개키다(한 줄에 하나). 설치 뒤에는
+<앱 루트>\\baro\\trust.json이 기준이며, 키 교체는 서명된 신뢰 키 변경 문서로만 한다(직접 고치지 않는다).
 
 처음 설치:  baro-apply.cmd install  -Root C:\\apps\\<앱> -Package E:\\<앱>-<버전>.zip
 업데이트:   baro-apply.cmd apply    -Root C:\\apps\\<앱> -Package E:\\<앱>-<버전>.zip
 롤백:       baro-apply.cmd rollback -Root C:\\apps\\<앱> [-Version <버전>]
 상태:       baro-apply.cmd status   -Root C:\\apps\\<앱>
 무결성:     baro-apply.cmd verify   -Root C:\\apps\\<앱>
+키 교체:    baro-apply.cmd trust    -Root C:\\apps\\<앱> -Package E:\\<문서>.trust.json
 실행:       C:\\apps\\<앱>\\launch.cmd
+apply·rollback에 -Restart를 붙이면 실행 중인 GUI 앱에 종료를 요청하고 같은 인자로 새 버전을 띄운다.
 
 모든 명령에 -Json을 붙이면 기계가 읽는 결과를 출력한다. 기록은 <앱 루트>\\logs\\baro-apply.log.
 종료 코드: 0 성공, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip,
-15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 20 입출력, 30 다른 작업 실행 중, 40 언어 모드.
+15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 20 입출력, 30 다른 작업 실행 중, 40 언어 모드.
 
-공개키 sha256: {pub_sha}
+신뢰 키 ID: {key_ids}
+공개키 파일 sha256: {pub_sha}
 스크립트 서명: {sig}
 """
 
@@ -61,14 +65,17 @@ def script_text() -> str:
     return resources.files("baro").joinpath("assets/baro-apply.ps1").read_text(encoding="utf-8-sig")
 
 
-def make_kit(pubkey_pem: Path, out_dir: Path, *, cert_thumbprint: str | None = None,
+def make_kit(pubkey_pem: Path | list[Path], out_dir: Path, *, cert_thumbprint: str | None = None,
              timestamp_url: str | None = None) -> dict:
+    """pubkey_pem이 여러 개면 장비가 처음부터 모두 믿는다(평소 키 + 오프라인 예비 키 권장)."""
+    pems = list(pubkey_pem) if isinstance(pubkey_pem, (list, tuple)) else [pubkey_pem]
     out_dir = out_dir.resolve()
     if out_dir.exists() and any(out_dir.iterdir()):
         raise BaroError("io", f"출력 폴더가 비어 있지 않습니다: {out_dir}", hint="새 폴더를 지정하세요(기존 키트를 덮어쓰지 않음).")
     out_dir.mkdir(parents=True, exist_ok=True)
-    blob = signing.cng_blob_from_pem(pubkey_pem)
-    (out_dir / "baro-pubkey.b64").write_text(blob, encoding="ascii")
+    blobs = list(dict.fromkeys(signing.cng_blob_from_pem(p) for p in pems))
+    key_ids = [signing.key_id(b) for b in blobs]
+    (out_dir / "baro-pubkey.b64").write_text("\n".join(blobs) + "\n", encoding="ascii")
     ps1 = out_dir / "baro-apply.ps1"
     ps1.write_text(script_text(), encoding="utf-8-sig")  # PS 5.1은 BOM이 있어야 한글을 UTF-8로 읽는다
     (out_dir / "baro-apply.cmd").write_bytes(_CMD.encode("utf-8"))
@@ -87,6 +94,6 @@ def make_kit(pubkey_pem: Path, out_dir: Path, *, cert_thumbprint: str | None = N
         s = authenticode.check([ps1])[ps1]
         sig_status = f"{s.status} ({s.signer})"
     pub_sha = sha256_file(out_dir / "baro-pubkey.b64")
-    (out_dir / "README.txt").write_text(_README.format(pub_sha=pub_sha, sig=sig_status), encoding="utf-8-sig")
+    (out_dir / "README.txt").write_text(_README.format(pub_sha=pub_sha, sig=sig_status, key_ids=", ".join(key_ids)), encoding="utf-8-sig")
     return {"kit": str(out_dir), "files": sorted(p.name for p in out_dir.iterdir()),
-            "pubkey_sha256": pub_sha, "script_signature": sig_status}
+            "pubkey_sha256": pub_sha, "key_ids": key_ids, "script_signature": sig_status}

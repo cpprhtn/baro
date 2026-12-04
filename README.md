@@ -4,7 +4,7 @@
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.1.2 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
+> **상태: v0.1.3 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -100,13 +100,14 @@ dist/baro/<app_id>-<version>.baro/    부속물 — 반입 대상 아님
 
 ## 장비 쪽: `baro-apply`
 
-`baro apply-kit`이 만드는 키트(`baro-apply.ps1`, `baro-apply.cmd`, 이 장비가 믿을 공개키 `baro-pubkey.b64`)를 현장 PC에 **한 번** 들여놓습니다. 키트는 업데이트 패키지에 넣지 않습니다. 패키지가 자기 검증기를 바꿀 수 있으면 서명이 의미가 없기 때문입니다. 스크립트는 PowerShell 5.1 약 500줄이라 보안팀이 직접 읽고 승인할 수 있습니다.
+`baro apply-kit`이 만드는 키트(`baro-apply.ps1`, `baro-apply.cmd`, 이 장비가 믿을 공개키 `baro-pubkey.b64`)를 현장 PC에 **한 번** 들여놓습니다. 키트는 업데이트 패키지에 넣지 않습니다. 패키지가 자기 검증기를 바꿀 수 있으면 서명이 의미가 없기 때문입니다. 스크립트는 PowerShell 5.1 약 800줄(주석 포함)이라 보안팀이 직접 읽고 승인할 수 있습니다.
 
 | 명령 | 하는 일 |
 | --- | --- |
 | `install` | 첫 설치. 앱 루트, `launch.cmd`, `data\`, `logs\`를 만든다 |
 | `apply` | 서명 → zip 항목 → 파일 해시 → 버전·앱 ID·데이터 스키마 → **새 버전 폴더에서 헬스체크** → 포인터 전환. 헬스체크가 실패하면 적용하지 않는다 |
 | `rollback [-Version]` | 장비에 남아 있는 이전 버전으로. 대상의 서명·해시를 다시 검사하고, 데이터 스키마가 낮아지면 `-Force` 없이는 거부 |
+| `trust -Package <문서>` | 신뢰 키 변경 문서를 적용(아래 "서명 키 교체") |
 | `recover` | 전환 중 끊긴 상태 복구(`launch.cmd`가 실행 전에 자동으로 호출) |
 | `status`, `verify` | 현재 상태 / 현재 버전의 서명·파일 해시 검사 |
 
@@ -117,16 +118,40 @@ C:\apps\my-app\
   releases\1.0.0\  releases\1.1.0\   버전별 번들 (최근 3개 보관, -Keep으로 조정)
   current.txt                        현재 버전 포인터 (flush 후 ReplaceFile로 원자적 교체)
   launch.cmd                         현재 버전 실행
-  baro\                              키트 사본 (launch.cmd의 복구용)
+  baro\                              키트 사본 (launch.cmd의 복구용), trust.json (이 장비가 믿는 서명 키 목록)
   data\  logs\baro-apply.log         업데이트해도 유지 / 누가·언제·무엇을 했는지 JSON 줄 기록
 ```
 
 - 같은 앱 루트에 두 작업이 동시에 돌면 뒤의 것은 거부합니다(30).
 - 적용 도중 프로세스가 죽거나 전원이 끊겨도, 다음 실행 때 이전 버전 또는 새 버전 중 하나의 온전한 상태로 돌아옵니다.
 - 실행 중인 앱은 이전 버전 폴더에서 계속 돕니다. 재시작하면 새 버전으로 바뀝니다.
+- **`apply`·`rollback`에 `-Restart`**: 실행 중인 GUI 앱 창에 종료를 요청(WM_CLOSE)하고, 끝나면 **원래 실행 인자 그대로** 새 버전을 띄웁니다. 강제 종료는 하지 않습니다. 창이 없는 프로세스, 다른 사용자 세션의 앱, `-RestartTimeoutSec`(기본 30초) 안에 끝나지 않는 앱은 그대로 두고 경고만 남깁니다. 실행 중이 아니었으면 새로 띄우지 않습니다. 앱은 창 닫기(종료 요청)에서 작업을 저장하고 끝나도록 만들어 두세요.
 - 모든 명령에 `-Json`을 붙이면 UTF-8 JSON으로 결과를 냅니다.
 
-종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.
+종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.
+
+### 서명 키 교체
+
+장비는 신뢰 키 목록(`<앱 루트>aro	rust.json`)에 있는 키 중 하나로 서명된 패키지만 받습니다. 목록은 **지금 믿는 키로 서명한 "신뢰 키 변경 문서"로만** 바뀝니다. 장비에서 파일을 직접 고치지 않습니다.
+
+```powershell
+# 처음부터 예비 키를 함께 믿게 해 두기(권장): 평소 키 + 오프라인 보관 예비 키
+baro apply-kit --pubkey release.pub.pem --pubkey backup.pub.pem --out kit
+
+# 정기 교체: 새 키를 만들고, 지금 키로 "새 키 추가·옛 키 폐기" 문서에 서명
+baro keygen --name release-2027 --out keys
+baro trust --sign-key release.key.pem --add keyselease-2027.pub.pem --revoke release.pub.pem --out rotate-2027.trust.json
+
+# 장비에 적용: 따로 적용하거나, 새 키로 서명한 다음 업데이트에 넣어 한 번에
+baro-apply.cmd trust -Root C:pps\my-app -Package rotate-2027.trust.json
+baro pack distaro\my-app-1.3.0 --trust rotate-2027.trust.json
+```
+
+- 문서마다 순번(`--seq`, 기본은 현재 시각)이 있고, 장비는 이미 적용한 순번 이하의 문서를 거부합니다(재전송 방지). 같은 문서를 다시 적용하면 아무것도 바뀌지 않습니다.
+- 폐기한 키는 다시 추가할 수 없고, 모든 키를 폐기하는 문서는 거부합니다.
+- 폐기한 키로 서명된 패키지는 받지 않고, 그 키로 서명된 버전으로는 롤백하지 않습니다.
+- **키가 유출되면**: 남은 키(예비 키)로 "유출된 키 폐기 + 새 키 추가" 문서에 서명해 배포합니다. 예비 키가 없으면 장비에 키트를 다시 들여놓아야 합니다.
+- `baro keygen`·`apply-kit`·`status`가 키 ID(공개키 sha256 앞 16자)를 보여 줍니다.
 
 **허용 목록(WDAC·AppLocker)·그룹 정책 환경**: PowerShell이 Constrained Language Mode면 스크립트가 바로 종료합니다(40). 실행 정책이 그룹 정책으로 `AllSigned`로 강제되면 `-ExecutionPolicy Bypass`가 통하지 않습니다. 두 경우 모두 `baro apply-kit --cert-thumbprint <코드 서명 인증서 지문>`으로 스크립트에 서명하고, 그 서명자를 허용 목록에서 허용해야 합니다.
 
@@ -150,7 +175,8 @@ C:\apps\my-app\
 - 서명된 런처 exe (지금은 `launch.cmd`)
 - 차분 업데이트 패키지 (지금은 전체 패키지)
 - 허용 목록 제품별 import 형식 (AhnLab EPS, TXOne, WDAC 등)
-- 서비스 프로파일 등록, Windows 외 빌드 호스트
+- 서비스 프로파일 등록, 창 없는 앱(job·service)의 자동 재시작
+- 리눅스 장비, Windows 외 빌드 호스트
 
 ## 라이선스
 
