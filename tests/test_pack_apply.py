@@ -168,3 +168,66 @@ def test_apply_script_end_to_end(tmp_path, keys):
     assert rc == 0 and j["to"] == "1.1.0" and j["language_mode"] == "FullLanguage"
     log = (root / "logs" / "baro-apply.log").read_text(encoding="utf-8-sig").strip().splitlines()
     assert len(log) >= 9 and json.loads(log[-1])["action"] == "verify"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="baro-apply.ps1은 Windows PowerShell 5.1 대상")
+def test_apply_script_extra_files_and_version_spelling(tmp_path, keys):
+    """매니페스트에 없는 파일(끼워 넣은 .pth·숨김 DLL)도 변조로 본다. 1.1과 1.1.0은 같은 버전."""
+    kit = Path(make_kit(Path(keys["public_pem"]), tmp_path / "kit")["kit"])
+    root = tmp_path / "dev" / "app"
+    pk = {v: Path(pack(fake_bundle(tmp_path / "b", keys, v), tmp_path / "pkgs")["package"])
+          for v in ("1.0.0", "1.1.0", "1.1", "1.1.0.1")}
+
+    def ps(*a):
+        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                            str(kit / "baro-apply.ps1"), *map(str, a), "-Root", str(root), "-Json"],
+                           capture_output=True)
+        out = p.stdout.decode("utf-8")
+        return p.returncode, json.loads(out[out.index("{"):])
+
+    assert ps("install", "-Package", pk["1.0.0"])[0] == 0
+    assert ps("apply", "-Package", pk["1.1.0"])[0] == 0
+
+    rc, j = ps("apply", "-Package", pk["1.1"])                       # 표기만 다른 같은 버전
+    assert rc == 12 and "같은 버전" in j["message"]
+
+    # 롤백 대상에 .pth를 끼워 넣으면 롤백 거부
+    (root / "releases" / "1.0.0" / "site-packages" / "evil.pth").write_text("import os\n", encoding="utf-8")
+    rc, j = ps("rollback")
+    assert rc == 10 and "evil.pth" in j["message"]
+    assert (root / "current.txt").read_text(encoding="utf-8").strip() == "1.1.0"
+
+    # 현재 버전에 숨김 DLL → verify 실패
+    assert ps("verify")[0] == 0
+    dll = root / "releases" / "1.1.0" / "app" / "hidden.dll"
+    dll.write_bytes(b"MZ")
+    subprocess.run(["attrib", "+h", str(dll)], check=True)
+    rc, j = ps("verify")
+    assert rc == 10 and "hidden.dll" in j["message"]
+    dll.unlink()
+    assert ps("verify")[0] == 0
+
+    assert ps("apply", "-Package", pk["1.1.0.1"])[0] == 0              # 4자리 버전은 더 높다
+
+
+def test_keygen_password_protects_private_key(tmp_path, monkeypatch):
+    monkeypatch.setenv(signing.PASSWORD_ENV, "correct horse")
+    signing._KEY_CACHE.clear()
+    r = signing.keygen(tmp_path / "k", password=True)
+    pem = Path(r["private_key"]).read_bytes()
+    assert b"ENCRYPTED" in pem and r["encrypted"] is True
+    sig = signing.sign(b"data", Path(r["private_key"]))
+    assert signing.verify(b"data", sig, Path(r["public_pem"]))
+
+    signing._KEY_CACHE.clear()
+    monkeypatch.setenv(signing.PASSWORD_ENV, "wrong")
+    with pytest.raises(BaroError, match="암호가 틀렸거나"):
+        signing.sign(b"data", Path(r["private_key"]))
+
+    signing._KEY_CACHE.clear()
+    monkeypatch.delenv(signing.PASSWORD_ENV)
+    monkeypatch.setattr(sys, "stdin", None)
+    with pytest.raises(BaroError) as e:
+        signing.sign(b"data", Path(r["private_key"]))
+    assert signing.PASSWORD_ENV in e.value.hint
+    signing._KEY_CACHE.clear()

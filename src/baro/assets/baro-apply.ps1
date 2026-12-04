@@ -359,15 +359,95 @@ function Invoke-Recover {
     return , $acts
 }
 
+function ConvertTo-VersionKey([string]$V) {
+    # 1.2 = 1.2.0 = 1.2.0.0 (PEP 440처럼 뒤의 0은 같은 버전). [version]만 쓰면 1.2 < 1.2.0으로 본다.
+    $p = @($V.Split('.') | ForEach-Object { [int]$_ })
+    while ($p.Count -lt 4) { $p += 0 }
+    return New-Object Version($p[0], $p[1], $p[2], $p[3])
+}
+
 function Get-Releases {
     # 완전한(manifest.json이 있는) 버전 폴더를 버전 내림차순으로
     if (-not (Test-Path -LiteralPath $Releases)) { return @() }
     $list = foreach ($d in (Get-ChildItem -LiteralPath $Releases -Directory)) {
         if ($d.Name -match $VersionPattern -and (Test-Path -LiteralPath (Join-Path $d.FullName 'manifest.json'))) {
-            [pscustomobject]@{ Version = $d.Name; Path = $d.FullName; Sort = [version]$d.Name }
+            [pscustomobject]@{ Version = $d.Name; Path = $d.FullName; Sort = ConvertTo-VersionKey $d.Name }
         }
     }
     return @($list | Sort-Object Sort -Descending)
+}
+
+# ---------------------------------------------------------------- 폴더 권한
+# 관리자가 apply할 때 실행·검증하는 파일(키트, 앱 루트, 신뢰 저장소, 스테이징)을 일반 사용자가 바꿀 수 있으면
+# 권한 상승 통로가 된다. C:\ 바로 아래 새 폴더는 기본으로 Authenticated Users가 수정할 수 있다.
+# 쓰기 권한이 있어도 되는 계정: Administrators, SYSTEM, CREATOR OWNER, TrustedInstaller (+ 지금 실행 중인 계정)
+$TrustedWriterSids = @('S-1-5-32-544', 'S-1-5-18', 'S-1-3-0', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$WriteRights = [int]([Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership') `
+    -bor 0x40000000 -bor 0x10000000   # GENERIC_WRITE, GENERIC_ALL (상속 전용 항목에 이 형태로 남는다)
+
+function Test-IsAdmin {
+    $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-WritableByOthers([string]$Path) {
+    # 관리자 계열·지금 실행 계정 외의 계정(Users, Authenticated Users, 개별 사용자 등)에 쓰기 계열 허용 항목이 있는가.
+    # 하위에만 상속되는 항목도 센다(그 폴더 아래 파일을 바꿀 수 있으므로).
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($a in (Get-Acl -LiteralPath $Path).Access) {
+        if ([string]$a.AccessControlType -ne 'Allow') { continue }
+        if (-not ([int]$a.FileSystemRights -band $WriteRights)) { continue }
+        try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$a.IdentityReference }
+        if ($TrustedWriterSids -notcontains $sid -and $sid -ne $me) { return $true }
+    }
+    return $false
+}
+
+function Test-UnderUserProfile([string]$Path) {
+    $profiles = [IO.Path]::GetFullPath((Join-Path $env:SystemDrive 'Users')).TrimEnd('\') + '\'
+    return ($Path + '\').StartsWith($profiles, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Invoke-IcaclsChecked([string[]]$IcaclsArgs) {
+    $out = & icacls.exe @IcaclsArgs 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { Complete-Action 20 "권한 설정 실패(icacls $($IcaclsArgs -join ' ')): $out" }
+}
+
+function Protect-AppRoot {
+    # install·apply·rollback 때. 서비스 루트는 service/schedule install이 서비스 계정 기준으로 이미 강화했다.
+    if ((Test-ServiceRoot) -or (Test-UnderUserProfile $Root)) { return }
+    $check = @($Root, $Releases, (Join-Path $Root 'baro'))
+    if (-not @($check | Where-Object { Test-WritableByOthers $_ }).Count) { return }
+    if (-not (Test-IsAdmin)) {
+        Add-Warning "앱 루트($Root)를 일반 사용자가 수정할 수 있습니다. 관리자가 나중에 apply하면 바뀐 파일이 관리자 권한으로 실행될 수 있습니다. 관리자 PowerShell에서 실행하면 baro가 권한을 강화합니다."
+        return
+    }
+    # GUI 앱은 로그인한 사용자 계정으로 돈다: 앱 파일은 읽기·실행만, data·logs·run만 수정 가능
+    $admins = '*S-1-5-32-544'; $system = '*S-1-5-18'; $users = '*S-1-5-32-545'
+    $private = @('data', 'logs', 'run')
+    foreach ($d in $private) { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
+    Invoke-IcaclsChecked @($Root, '/setowner', $admins, '/T', '/C', '/Q')
+    Invoke-IcaclsChecked @($Root, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F", "${users}:(OI)(CI)RX", '/Q')
+    foreach ($item in Get-ChildItem -LiteralPath $Root -Force) {
+        if ($private -contains $item.Name) { continue }
+        Invoke-IcaclsChecked @($item.FullName, '/reset', '/T', '/C', '/Q')
+    }
+    foreach ($d in $private) {
+        $p = Join-Path $Root $d
+        Invoke-IcaclsChecked @($p, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F", "${users}:(OI)(CI)M", '/Q')
+        Get-ChildItem -LiteralPath $p -Force | ForEach-Object { Invoke-IcaclsChecked @($_.FullName, '/reset', '/T', '/C', '/Q') }
+    }
+    $Result['acl'] = '앱 루트 권한 강화(관리자·SYSTEM 전체, 사용자 읽기·실행, data·logs·run만 사용자 수정)'
+}
+
+function Test-KitWritable {
+    # 관리자 실행인데 키트(이 스크립트)를 일반 사용자가 바꿀 수 있으면 경고
+    if (-not (Test-IsAdmin)) { return }
+    $kit = @($PSScriptRoot) + @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Force | ForEach-Object FullName)
+    if (@($kit | Where-Object { Test-WritableByOthers $_ }).Count) {
+        Add-Warning "키트 폴더($PSScriptRoot)를 일반 사용자가 수정할 수 있습니다. 관리자로 실행하는 스크립트가 바꿔치기될 수 있으니 관리자만 쓸 수 있는 곳(예: C:\Program Files\baro-kit)에 두세요."
+    }
 }
 
 function Test-ReleaseIntegrity([string]$Dir) {
@@ -382,10 +462,20 @@ function Test-ReleaseIntegrity([string]$Dir) {
         return 11
     }
     $m = ConvertFrom-JsonBytes $mBytes
+    $listed = @{}
     foreach ($rel in $m['files'].Keys) {
         $p = Join-Path $Dir ($rel -replace '/', '\')
-        if (-not (Test-Path -LiteralPath $p)) { return 10 }
-        if ((Get-FileSha256 $p) -ne ([string]$m['files'][$rel]).ToLowerInvariant()) { return 10 }
+        if (-not (Test-Path -LiteralPath $p)) { $script:IntegrityNote = "파일 없음: $rel"; return 10 }
+        if ((Get-FileSha256 $p) -ne ([string]$m['files'][$rel]).ToLowerInvariant()) { $script:IntegrityNote = "해시 불일치: $rel"; return 10 }
+        $listed[$rel.ToLowerInvariant()] = $true
+    }
+    # 매니페스트에 없는 파일도 변조다: site-packages의 .pth 한 줄, runtime\의 DLL은 실행 때 그대로 쓰인다.
+    $full = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
+    $base = $full.Length + 1
+    foreach ($f in [IO.Directory]::EnumerateFiles($full, '*', [IO.SearchOption]::AllDirectories)) {   # 숨김·시스템 파일 포함
+        $rel = $f.Substring($base).Replace('\', '/')
+        if ($rel -eq 'manifest.json' -or $rel -eq 'manifest.sig') { continue }
+        if (-not $listed.ContainsKey($rel.ToLowerInvariant())) { $script:IntegrityNote = "매니페스트에 없는 파일: $rel"; return 10 }
     }
     return 0
 }
@@ -694,6 +784,7 @@ function Invoke-Install {
     $lock = Open-Lock
     if (Read-Current) { Complete-Action 17 "이미 설치돼 있습니다(현재 $(Read-Current)). 업데이트는 apply를 쓰세요." }
     [void](Invoke-Recover)
+    Protect-AppRoot
     $pkg = Open-VerifiedPackage ''
     $Result.to = $pkg.Version
     Test-PathLengths $pkg
@@ -715,12 +806,16 @@ function Invoke-Apply {
     $cur = Read-Current
     if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다. 처음에는 install을 쓰세요.' }
     $Result.from = $cur
+    Protect-AppRoot
     $curM = Read-Manifest (Join-Path $Releases $cur)
     $curApp = [string](Get-Field $curM 'app_id' '')
     $pkg = Open-VerifiedPackage $curApp
     $Result.to = $pkg.Version
     if ($curApp -and $pkg.AppId -ne $curApp) { $pkg.Zip.Dispose(); Complete-Action 15 "다른 앱의 패키지입니다(설치: $curApp, 패키지: $($pkg.AppId))." }
-    if ([version]$pkg.Version -le [version]$cur) {
+    if ((ConvertTo-VersionKey $pkg.Version) -eq (ConvertTo-VersionKey $cur) -and $pkg.Version -ne $cur) {
+        $pkg.Zip.Dispose(); Complete-Action 12 "같은 버전입니다(표기만 다름: 현재 $cur, 패키지 $($pkg.Version)). 버전을 올려 다시 빌드하세요."
+    }
+    if ((ConvertTo-VersionKey $pkg.Version) -le (ConvertTo-VersionKey $cur)) {
         $pkg.Zip.Dispose(); Complete-Action 12 "다운그레이드 거부: 현재 $cur, 패키지 $($pkg.Version). 이전 버전으로 가려면 rollback을 쓰세요."
     }
     $curSchema = [int](Get-Field $curM 'data_schema' 1)
@@ -755,12 +850,13 @@ function Invoke-Rollback {
     $cur = Read-Current
     if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다.' }
     $Result.from = $cur
+    Protect-AppRoot
     $all = Get-Releases
     if ($Version) {
         $target = $all | Where-Object { $_.Version -eq $Version } | Select-Object -First 1
         if (-not $target) { Complete-Action 17 "장비에 $Version 버전이 없습니다. 있는 버전: $(($all | ForEach-Object Version) -join ', ')" }
     } else {
-        $target = $all | Where-Object { $_.Sort -lt [version]$cur } | Select-Object -First 1
+        $target = $all | Where-Object { $_.Sort -lt (ConvertTo-VersionKey $cur) } | Select-Object -First 1
         if (-not $target) { Complete-Action 17 "현재 $cur 보다 낮은 버전이 장비에 없습니다." }
     }
     if ($target.Version -eq $cur) { Complete-Action 17 "이미 $cur 입니다." }
@@ -773,7 +869,7 @@ function Invoke-Rollback {
     $script:IntegrityNote = ''
     $integrity = Test-ReleaseIntegrity $target.Path
     if ($integrity -eq 11) { Complete-Action 11 "롤백 대상 $($target.Version)의 서명을 받아들일 수 없어 롤백하지 않았습니다. $script:IntegrityNote" }
-    if ($integrity -ne 0) { Complete-Action $integrity "롤백 대상 $($target.Version)의 무결성 검사 실패(손상·변조). 롤백하지 않았습니다." }
+    if ($integrity -ne 0) { Complete-Action $integrity "롤백 대상 $($target.Version)의 무결성 검사 실패(손상·변조). 롤백하지 않았습니다. $script:IntegrityNote" }
     if ((Test-ServiceRoot) -and -not $NoRestart) {
         $tail = Invoke-ServiceSwitch $cur $target.Version $false $false
     } else {
@@ -848,8 +944,8 @@ function Invoke-Verify {
     $script:IntegrityNote = ''
     $code = Test-ReleaseIntegrity (Join-Path $Releases $cur)
     switch ($code) {
-        0 { Complete-Action 0 "verify OK: $cur (서명·파일 해시 일치)" }
-        10 { Complete-Action 10 "verify 실패: $cur 의 파일이 매니페스트와 다릅니다(손상·변조·자기 쓰기)." }
+        0 { Complete-Action 0 "verify OK: $cur (서명·파일 해시 일치, 추가 파일 없음)" }
+        10 { Complete-Action 10 "verify 실패: $cur 의 파일이 매니페스트와 다릅니다(손상·변조·자기 쓰기). $script:IntegrityNote" }
         default { Complete-Action 11 "verify 실패: $cur 의 매니페스트 서명을 받아들일 수 없습니다. $script:IntegrityNote" }
     }
 }
@@ -859,6 +955,7 @@ if (Test-Path -LiteralPath $ServiceScript) { . $ServiceScript }
 elseif ($Action -in 'service', 'schedule') { Complete-Action 2 "baro-service.ps1이 키트에 없습니다: $ServiceScript (baro apply-kit으로 키트를 다시 만드세요)" }
 
 try {
+    if ($Action -in 'install', 'apply', 'rollback', 'trust', 'service', 'schedule') { Test-KitWritable }
     switch ($Action) {
         'install' { Invoke-Install }
         'apply' { Invoke-Apply }

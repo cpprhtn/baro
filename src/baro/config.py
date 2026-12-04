@@ -15,7 +15,7 @@ _VERSION = re.compile(r"^\d+(\.\d+){1,3}$")
 _SCRIPT = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
 SERVICE_DEFAULTS = {"restart": "always", "stop_timeout": 20, "health_url": "", "health_timeout": 60,
                     "health_status": [200, 399], "pre_start": [], "log_days": 14, "log_part_mb": 20,
-                    "log_day_mb": 200}   # 장비 쪽 apply가 [version]으로 순서를 비교한다
+                    "log_day_mb": 200}
 
 
 @dataclass

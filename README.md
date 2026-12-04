@@ -41,7 +41,7 @@ profile = "gui"               # gui | service | job (자동 감지하지 않음)
 빌드 PC:
 
 ```powershell
-baro keygen --out C:\keys                                   # 릴리스 서명 키 (개인키는 사람이 보관)
+baro keygen --out C:\keys --password                        # 릴리스 서명 키 (개인키는 암호로 보호해 사람이 보관)
 baro apply-kit --pubkey C:\keys\baro-release.pub.pem --out C:\baro-kit   # 장비용 키트 (한 번)
 
 uv lock
@@ -66,7 +66,7 @@ C:\baro-kit\baro-apply.cmd rollback -Root C:\apps\my-app
 
 | 단계 | 내용 | 막는 문제 |
 | --- | --- | --- |
-| 서명된 런타임 | python.org Windows embeddable을 받아 모든 PE의 Authenticode 서명(PSF·Microsoft)을 검증 | 미서명 인터프리터는 허용 목록 게시자 규칙을 못 씀 |
+| 서명된 런타임 | python.org Windows embeddable을 받아 zip 전체를 python.org 공개 SHA-256과 대조(표준 라이브러리 zip까지)하고, 모든 PE의 Authenticode 서명(PSF·Microsoft)을 검증. 오프라인이면 대조하지 못했다고 경고 | 미서명 인터프리터는 허용 목록 게시자 규칙을 못 씀 |
 | 잠긴 의존성 | `uv.lock`을 `pylock.toml`(휠별 정확한 URL·해시)로 내보내 휠만 설치. PyTorch CUDA처럼 별도 인덱스 패키지도 그대로. 프로젝트는 wheel로 설치 | 빌드마다 다른 패키지, 변조된 휠 |
 | 격리 | `._pth`로 `sys.path` 고정. `import site`는 켜지 않고 의존성의 `.pth`는 baro가 직접 처리(경로 줄은 `._pth`로, import 줄은 진입점에서) | `PYTHONPATH`·`PYTHONHOME`·작업 폴더·사용자 site(`%APPDATA%\Python`)를 통한 오염. pywin32처럼 `.pth`에 기대는 패키지 |
 | 정리 | `site-packages/bin`(entry-point exe)과 패키지 내부 `tests` 제거 | 옮기면 깨지는 exe, 불필요한 허용 목록 항목 |
@@ -115,7 +115,7 @@ dist/baro/<app_id>-<version>.baro/    부속물 — 반입 대상 아님
 | `rollback [-Version]` | 장비에 남아 있는 이전 버전으로. 대상의 서명·해시를 다시 검사하고, 데이터 스키마가 낮아지면 `-Force` 없이는 거부 |
 | `trust -Package <문서>` | 신뢰 키 변경 문서를 적용(아래 "서명 키 교체") |
 | `recover` | 전환 중 끊긴 상태 복구(`launch.cmd`가 실행 전에 자동으로 호출) |
-| `status`, `verify` | 현재 상태 / 현재 버전의 서명·파일 해시 검사 |
+| `status`, `verify` | 현재 상태 / 현재 버전의 서명·파일 해시 검사. 매니페스트에 없는 파일이 있어도 실패(예: 끼워 넣은 `.pth`·DLL) |
 
 앱 루트 구조:
 
@@ -133,12 +133,17 @@ C:\apps\my-app\
 - 실행 중인 앱은 이전 버전 폴더에서 계속 돕니다. 재시작하면 새 버전으로 바뀝니다.
 - **`apply`·`rollback`에 `-Restart`**: 실행 중인 GUI 앱 창에 종료를 요청(WM_CLOSE)하고, 끝나면 **원래 실행 인자 그대로** 새 버전을 띄웁니다. 강제 종료는 하지 않습니다. 창이 없는 프로세스, 다른 사용자 세션의 앱, `-RestartTimeoutSec`(기본 30초) 안에 끝나지 않는 앱은 그대로 두고 경고만 남깁니다. 실행 중이 아니었으면 새로 띄우지 않습니다. 앱은 창 닫기(종료 요청)에서 작업을 저장하고 끝나도록 만들어 두세요.
 - 모든 명령에 `-Json`을 붙이면 UTF-8 JSON으로 결과를 냅니다.
+- **폴더 권한**: 관리자가 실행하는 스크립트와 그 스크립트가 검증·실행하는 파일을 일반 사용자가 바꿀 수 있으면 권한 상승 통로가 됩니다. `C:\` 바로 아래 새 폴더는 Windows 기본값으로 일반 사용자(Authenticated Users)가 수정할 수 있습니다.
+  - 관리자 PowerShell에서 `install`·`apply`·`rollback`을 실행하면, 앱 루트를 관리자·SYSTEM만 쓸 수 있게 바꿉니다. 일반 사용자는 읽기·실행만 되고, `data\`·`logs\`·`run\`만 수정할 수 있습니다. 그 뒤의 업데이트는 관리자 권한이 필요합니다.
+  - 관리자가 아니면 바꾸지 않고, 루트를 다른 계정이 수정할 수 있다고 경고합니다. 사용자 프로필 아래 루트는 그 사용자의 앱으로 보고 건드리지 않습니다.
+  - 키트 폴더를 다른 계정이 수정할 수 있으면 관리자 실행 때 경고합니다. 키트는 관리자만 쓸 수 있는 곳(예: `C:\Program Files\baro-kit`)에 두세요.
+- 버전은 뒤의 0을 무시하고 비교합니다(`1.2` = `1.2.0`). 표기만 다른 같은 버전은 apply가 거부합니다.
 
 종료 코드: 0 성공, 2 인자, 10 해시, 11 서명, 12 다운그레이드, 13 헬스체크 실패(적용 안 함), 14 위험한 zip 항목, 15 다른 앱, 16 데이터 스키마 하향, 17 설치 상태, 18 신뢰 키 변경 거부, 19 서비스 시작·상태 확인 실패(가능하면 이전 버전으로 되돌림), 20 입출력, 30 다른 작업 실행 중, 40 PowerShell 언어 모드.
 
 ### 서명 키 교체
 
-장비는 신뢰 키 목록(`<앱 루트>aro	rust.json`)에 있는 키 중 하나로 서명된 패키지만 받습니다. 목록은 **지금 믿는 키로 서명한 "신뢰 키 변경 문서"로만** 바뀝니다. 장비에서 파일을 직접 고치지 않습니다.
+장비는 신뢰 키 목록(`<앱 루트>\baro\trust.json`)에 있는 키 중 하나로 서명된 패키지만 받습니다. 목록은 **지금 믿는 키로 서명한 "신뢰 키 변경 문서"로만** 바뀝니다. 장비에서 파일을 직접 고치지 않습니다.
 
 ```powershell
 # 처음부터 예비 키를 함께 믿게 해 두기(권장): 평소 키 + 오프라인 보관 예비 키
@@ -149,13 +154,15 @@ baro keygen --name release-2027 --out keys
 baro trust --sign-key release.key.pem --add keys\release-2027.pub.pem --revoke release.pub.pem --out rotate-2027.trust.json
 
 # 장비에 적용: 따로 적용하거나, 새 키로 서명한 다음 업데이트에 넣어 한 번에
-baro-apply.cmd trust -Root C:pps\my-app -Package rotate-2027.trust.json
-baro pack distaro\my-app-1.3.0 --trust rotate-2027.trust.json
+baro-apply.cmd trust -Root C:\apps\my-app -Package rotate-2027.trust.json
+baro pack dist\baro\my-app-1.3.0 --trust rotate-2027.trust.json
 ```
 
 - 문서마다 순번(`--seq`, 기본은 현재 시각)이 있고, 장비는 이미 적용한 순번 이하의 문서를 거부합니다(재전송 방지). 같은 문서를 다시 적용하면 아무것도 바뀌지 않습니다.
 - 폐기한 키는 다시 추가할 수 없고, 모든 키를 폐기하는 문서는 거부합니다.
 - 폐기한 키로 서명된 패키지는 받지 않고, 그 키로 서명된 버전으로는 롤백하지 않습니다.
+- **정기 교체라면 폐기를 미루세요.** 새 키 추가 문서만 먼저 배포하고, 옛 키로 서명된 버전이 장비에서 정리된 뒤(기본 최근 3개 보관) 폐기 문서를 배포하면 그 사이 롤백 대상이 사라지지 않습니다. 위 예시처럼 추가와 폐기를 한 문서에 넣는 것은 유출됐을 때의 방법입니다.
+- 업데이트 패키지에 넣은 키 변경 문서는 패키지 검증보다 먼저 적용되고, 그 패키지가 다운그레이드·헬스체크 실패 등으로 거부돼도 **적용된 채로 남습니다**. 문서 자체가 지금 믿는 키로 서명된 유효한 변경이기 때문입니다.
 - **키가 유출되면**: 남은 키(예비 키)로 "유출된 키 폐기 + 새 키 추가" 문서에 서명해 배포합니다. 예비 키가 없으면 장비에 키트를 다시 들여놓아야 합니다.
 - `baro keygen`·`apply-kit`·`status`가 키 ID(공개키 sha256 앞 16자)를 보여 줍니다.
 

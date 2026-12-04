@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -59,6 +60,53 @@ def fetch_embed(version: str, local_zip: Path | None = None) -> Path:
                         detail=str(e)) from e
     tmp.replace(dst)
     return dst
+
+
+_API_RELEASE = "https://www.python.org/api/v2/downloads/release/?name=Python%20{v}"
+_API_FILES = "https://www.python.org/api/v2/downloads/release_file/?release={id}"
+_WIN_INDEX = "https://www.python.org/ftp/python/index-windows.json"   # Python 설치 관리자 색인(정식 배포 zip 해시)
+
+
+def _get_json(url: str, timeout: float = 15):
+    import json
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def official_sha256(url: str, version: str) -> str | None:
+    """python.org가 공개한 그 파일의 SHA-256. 못 찾거나 오프라인이면 None."""
+    try:
+        rel = _get_json(_API_RELEASE.format(v=version))
+        if rel:
+            rid = rel[0]["resource_uri"].rstrip("/").split("/")[-1]
+            for f in _get_json(_API_FILES.format(id=rid)):
+                if f.get("url") == url and f.get("sha256_sum"):
+                    return f["sha256_sum"].lower()
+        page, n = _WIN_INDEX, 0
+        while page and n < 20:
+            idx = _get_json(page)
+            for v in idx.get("versions", []):
+                if v.get("url") == url and (v.get("hash") or {}).get("sha256"):
+                    return v["hash"]["sha256"].lower()
+            nxt = idx.get("next")
+            page = urllib.parse.urljoin(page, nxt) if nxt else None
+            n += 1
+    except Exception:
+        return None
+    return None
+
+
+def verify_official(path: Path, url: str, version: str) -> dict:
+    """받은(또는 캐시된·지정한) zip을 python.org 공개 해시와 대조. 다르면 오류, 확인 못 하면 unverified."""
+    actual = sha256_file(path)
+    expected = official_sha256(url, version)
+    if expected is None:
+        return {"file": path.name, "sha256": actual, "official": None, "status": "unverified"}
+    if actual != expected:
+        raise BaroError("runtime", f"{path.name}의 SHA-256이 python.org 공개 값과 다릅니다.",
+                        hint="캐시나 지정한 파일이 손상·변조됐을 수 있습니다. 캐시 파일을 지우고 다시 빌드하세요: " + str(path),
+                        detail=f"받은 값:   {actual}\npython.org: {expected}")
+    return {"file": path.name, "sha256": actual, "official": expected, "status": "ok"}
 
 
 def fetch_full(version: str, local_zip: Path | None = None) -> Path:

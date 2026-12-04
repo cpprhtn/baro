@@ -104,8 +104,9 @@ def cmd_apply_kit(args) -> int:
 
 
 def cmd_keygen(args) -> int:
-    r = signing.keygen(Path(args.out), args.name)
-    _out(args, r, [f"개인키: {r['private_key']}  ← 사람이 보관(하드웨어 토큰 권장). 저장소·AI 도구에 넣지 마세요.",
+    r = signing.keygen(Path(args.out), args.name, password=args.password)
+    _out(args, r, [f"개인키: {r['private_key']}" + (" (암호로 보호됨)" if r["encrypted"] else " (암호 없음: --password 권장)")
+                   + "  ← 사람이 보관(하드웨어 토큰 권장). 저장소·AI 도구에 넣지 마세요.",
                    f"공개키(PEM): {r['public_pem']}", f"공개키(CNG blob, PowerShell apply용): {r['public_cng_blob']}",
                    f"키 ID: {r['key_id']}"])
     return 0
@@ -165,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     k = sub.add_parser("keygen", help="릴리스 서명 키 쌍 생성(ECDSA P-256)")
     k.add_argument("--out", default=".")
     k.add_argument("--name", default="baro-release")
+    k.add_argument("--password", action="store_true",
+                   help="개인키를 암호로 보호(입력 프롬프트, 자동화는 환경변수 BARO_KEY_PASSWORD). 서명할 때 암호를 묻는다")
     k.set_defaults(func=cmd_keygen)
 
     t = sub.add_parser("trust", help="신뢰 키 변경 문서(키 추가·폐기) 생성. 장비가 지금 믿는 키로 서명")

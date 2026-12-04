@@ -95,6 +95,8 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
     side.mkdir(parents=True)
 
     zip_path = runtime.fetch_embed(cfg.python, python_zip)
+    # 서명은 PE 파일만 확인된다. 표준 라이브러리 zip·.py까지 포함한 zip 전체를 python.org 공개 해시와 대조
+    origin = [runtime.verify_official(zip_path, runtime.EMBED_URL.format(v=cfg.python), cfg.python)]
     rt = runtime.install_runtime(zip_path, bundle / "runtime", cfg.python_tag, allow_unsigned=allow_unsigned_runtime)
     step("런타임 준비·서명 검증")
 
@@ -120,8 +122,9 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
     tk: dict | None = None
 
     def add_tk(reason: str) -> dict:
-        info = runtime.add_tkinter(runtime.fetch_full(cfg.python, python_full_zip), bundle / "runtime",
-                                   allow_unsigned=allow_unsigned_runtime)
+        full = runtime.fetch_full(cfg.python, python_full_zip)
+        origin.append(runtime.verify_official(full, runtime.FULL_URL.format(v=cfg.python), cfg.python))
+        info = runtime.add_tkinter(full, bundle / "runtime", allow_unsigned=allow_unsigned_runtime)
         info["reason"] = reason
         layout.compile_bytecode(bundle, [bundle / "runtime" / "tkinter"])
         log(f"  tkinter 추가({reason}): {info['tcl_version']}, 파일 {info['files']}개, {info['size_mb']}MB")
@@ -178,6 +181,11 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
                                  + (" tkinter는 [tool.baro] tkinter = \"auto\"(기본) 또는 true면 넣습니다." if "tkinter" in gaps else "")})
     step("스모크 테스트(import)")
 
+    unverified = [o for o in origin if o["status"] != "ok"]
+    if unverified:
+        warnings.append({"kind": "runtime_hash", "message": "python.org 공개 해시와 대조하지 못했습니다(오프라인이거나 목록에 없음).",
+                         "detail": "\n".join(f"{o['file']}: sha256 {o['sha256']}" for o in unverified),
+                         "hint": "네트워크가 되는 PC에서 같은 파일의 해시를 python.org와 비교해 두세요."})
     m = manifest.build_manifest(cfg, bundle, runtime_info=rt, uv_lock_sha256=lock_sha)
     mbytes = manifest.write_manifest(bundle, m)
     signed = False
@@ -211,7 +219,7 @@ def build(project_dir: Path, *, out_dir: Path | None = None, python_zip: Path | 
         "files": len(m["files"]), "size_mb": round(size / 2**20, 1),
         "runtime": {k: rt[k] for k in ("pe_files", "signed_valid", "signers", "zip_sha256")},
         "install": inst, "pruned": pruned, "pth": pth, "stdlib_missing": gaps, "compile_ok": comp["ok"], "deps": deps,
-        "vc_runtime": vc, "tkinter": tk, "longest_path": len(longest), "apply_root_max_len": root_budget,
+        "vc_runtime": vc, "tkinter": tk, "runtime_origin": origin, "longest_path": len(longest), "apply_root_max_len": root_budget,
         "smoke": smoke, "allowlist": allow, "warnings": warnings, "steps_sec": steps,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }

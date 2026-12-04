@@ -18,14 +18,37 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from .errors import BaroError
 
 
-def keygen(out_dir: Path, name: str = "baro-release") -> dict:
+PASSWORD_ENV = "BARO_KEY_PASSWORD"   # 자동화용. 대화형이면 프롬프트로 묻는다
+
+
+def _ask_password(prompt: str, confirm: bool = False) -> bytes:
+    import getpass
+    import os
+    import sys
+    env = os.environ.get(PASSWORD_ENV)
+    if env:
+        return env.encode("utf-8")
+    if not sys.stdin or not sys.stdin.isatty():
+        raise BaroError("signature", "개인키 암호가 필요한데 입력받을 수 없습니다(대화형 터미널 아님).",
+                        hint=f"환경변수 {PASSWORD_ENV}로 주거나 터미널에서 실행하세요.")
+    pw = getpass.getpass(prompt)
+    if confirm and getpass.getpass("암호 확인: ") != pw:
+        raise BaroError("usage", "두 암호가 다릅니다.")
+    if not pw:
+        raise BaroError("usage", "빈 암호는 쓸 수 없습니다.")
+    return pw.encode("utf-8")
+
+
+def keygen(out_dir: Path, name: str = "baro-release", *, password: bool = False) -> dict:
+    """password=True면 개인키 PEM을 암호로 보호(PKCS#8, 최선의 알고리즘). 서명할 때 암호를 묻는다."""
     out_dir.mkdir(parents=True, exist_ok=True)
     priv_path = out_dir / f"{name}.key.pem"
     if priv_path.exists():
         raise BaroError("io", f"키 파일이 이미 있습니다: {priv_path}", hint="덮어쓰지 않습니다. 다른 --name을 쓰세요.")
+    enc = (serialization.BestAvailableEncryption(_ask_password("개인키 암호: ", confirm=True)) if password
+           else serialization.NoEncryption())
     key = ec.generate_private_key(ec.SECP256R1())
-    priv_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                            serialization.NoEncryption()))
+    priv_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, enc))
     pub = key.public_key()
     pub_pem = out_dir / f"{name}.pub.pem"
     pub_pem.write_bytes(pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
@@ -33,7 +56,7 @@ def keygen(out_dir: Path, name: str = "baro-release") -> dict:
     blob = cng_blob_from_pem(pub_pem)
     pub_blob.write_text(blob, encoding="ascii")
     return {"private_key": str(priv_path), "public_pem": str(pub_pem), "public_cng_blob": str(pub_blob),
-            "key_id": key_id(blob)}
+            "key_id": key_id(blob), "encrypted": password}
 
 
 def key_id(blob_b64: str) -> str:
@@ -76,13 +99,30 @@ def cng_blob_from_pem(pub_pem: Path) -> str:
     return base64.b64encode(blob).decode("ascii")
 
 
+_KEY_CACHE: dict[str, ec.EllipticCurvePrivateKey] = {}   # 한 명령 안에서 암호를 한 번만 묻는다
+
+
 def _load_private(path: Path) -> ec.EllipticCurvePrivateKey:
+    cache_key = str(Path(path).resolve())
+    if cache_key in _KEY_CACHE:
+        return _KEY_CACHE[cache_key]
+    data = path.read_bytes() if path.exists() else None
+    if data is None:
+        raise BaroError("signature", f"서명 키를 읽을 수 없습니다: {path}", detail="파일 없음")
     try:
-        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        if b"ENCRYPTED" in data:
+            key = serialization.load_pem_private_key(data, password=_ask_password(f"개인키 암호({path.name}): "))
+        else:
+            key = serialization.load_pem_private_key(data, password=None)
+    except BaroError:
+        raise
+    except ValueError as e:
+        raise BaroError("signature", f"서명 키를 읽을 수 없습니다(암호가 틀렸거나 손상): {path}", detail=str(e)) from e
     except Exception as e:
         raise BaroError("signature", f"서명 키를 읽을 수 없습니다: {path}", detail=str(e)) from e
     if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
         raise BaroError("signature", "서명 키는 ECDSA P-256이어야 합니다.", hint="`baro keygen`으로 만드세요.")
+    _KEY_CACHE[cache_key] = key
     return key
 
 

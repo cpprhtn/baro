@@ -69,6 +69,20 @@ def test_add_tkinter_rejects_untrusted(tmp_path, monkeypatch, status, signer):
         runtime.add_tkinter(_full_zip(tmp_path / "full.zip"), rt)
 
 
+@pytest.mark.parametrize("official, expect", [("same", "ok"), (None, "unverified"), ("0" * 64, "error")])
+def test_verify_official_runtime_hash(tmp_path, monkeypatch, official, expect):
+    z = tmp_path / "python-3.14.10-embed-amd64.zip"
+    z.write_bytes(b"zip bytes")
+    actual = runtime.sha256_file(z)
+    monkeypatch.setattr(runtime, "official_sha256", lambda url, v: actual if official == "same" else official)
+    if expect == "error":
+        with pytest.raises(BaroError, match="python.org 공개 값과 다릅니다"):
+            runtime.verify_official(z, "u", "3.14.10")
+    else:
+        r = runtime.verify_official(z, "u", "3.14.10")
+        assert r["status"] == expect and r["sha256"] == actual
+
+
 def test_authenticode_check_survives_junk_pe(tmp_path):
     """깨진 PE가 있어도 조회 전체가 실패하지 않고 그 파일만 신뢰하지 않는다(실제 PowerShell)."""
     junk = tmp_path / "junk.dll"
