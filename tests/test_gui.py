@@ -7,7 +7,7 @@ from importlib import resources
 
 import pytest
 
-from baro import runtime
+from baro import authenticode, runtime
 from baro.config import load_config
 from baro.errors import BaroError
 from baro.install import no_wheel_packages
@@ -41,12 +41,17 @@ def _full_zip(path, tcl9=False):
     return path
 
 
+def _fake_check(status, signer):
+    return lambda paths: {p: authenticode.Signature(status, signer) for p in paths}
+
+
 @pytest.mark.parametrize("tcl9", [False, True])
-def test_add_tkinter_copies_only_tk_parts(tmp_path, tcl9):
+def test_add_tkinter_copies_only_tk_parts(tmp_path, tcl9, monkeypatch):
+    monkeypatch.setattr(authenticode, "check", _fake_check("Valid", "Python Software Foundation"))
     rt = tmp_path / "runtime"
     rt.mkdir()
     (rt / "zlib1.dll").write_bytes(b"embeddable")                      # 이미 있으면 덮지 않는다
-    info = runtime.add_tkinter(_full_zip(tmp_path / "full.zip", tcl9), rt, allow_unsigned=True)
+    info = runtime.add_tkinter(_full_zip(tmp_path / "full.zip", tcl9), rt)
     got = sorted(p.relative_to(rt).as_posix() for p in rt.rglob("*") if p.is_file())
     dlls = ["tcl90.dll", "tcl9tk90.dll"] if tcl9 else ["tcl86t.dll", "tk86t.dll"]
     tcl = [] if tcl9 else ["tcl/tcl8.6/init.tcl", "tcl/tk8.6/ttk/ttk.tcl"]
@@ -55,11 +60,24 @@ def test_add_tkinter_copies_only_tk_parts(tmp_path, tcl9):
     assert info["tcl_version"] == ("tcl90" if tcl9 else "tcl86t")
 
 
-def test_add_tkinter_rejects_unsigned(tmp_path):
+@pytest.mark.parametrize("status, signer", [("NotSigned", ""), ("Valid", "Someone Else"), ("Error", "")])
+def test_add_tkinter_rejects_untrusted(tmp_path, monkeypatch, status, signer):
+    monkeypatch.setattr(authenticode, "check", _fake_check(status, signer))
     rt = tmp_path / "runtime"
     rt.mkdir()
-    with pytest.raises(BaroError, match="서명"):
+    with pytest.raises(BaroError, match="신뢰 목록과 다릅니다"):
         runtime.add_tkinter(_full_zip(tmp_path / "full.zip"), rt)
+
+
+def test_authenticode_check_survives_junk_pe(tmp_path):
+    """깨진 PE가 있어도 조회 전체가 실패하지 않고 그 파일만 신뢰하지 않는다(실제 PowerShell)."""
+    junk = tmp_path / "junk.dll"
+    junk.write_bytes(FAKE_PE)
+    plain = tmp_path / "plain.dll"
+    plain.write_bytes(b"MZ" + b"\x90" * 2000)
+    sigs = authenticode.check([junk, plain])
+    assert set(sigs) == {junk, plain}
+    assert not any(s.valid for s in sigs.values())
 
 
 def test_add_tkinter_requires_tkinter_in_zip(tmp_path):

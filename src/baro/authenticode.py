@@ -19,12 +19,17 @@ $ErrorActionPreference = 'Stop'
 $paths = [IO.File]::ReadAllLines($ListFile, [Text.Encoding]::UTF8)
 $r = foreach ($p in $paths) {
     if (-not $p) { continue }
-    $s = Get-AuthenticodeSignature -LiteralPath $p
-    $n = ''
-    if ($s.SignerCertificate) {
-        $n = $s.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    # 깨진 PE·잠긴 파일은 환경에 따라 예외를 던진다(GitHub 러너 실측). 그 파일만 'Error'(신뢰 안 함)로 둔다.
+    try {
+        $s = Get-AuthenticodeSignature -LiteralPath $p
+        $n = ''
+        if ($s.SignerCertificate) {
+            $n = $s.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        }
+        [pscustomobject]@{ path = $p; status = [string]$s.Status; signer = $n }
+    } catch {
+        [pscustomobject]@{ path = $p; status = 'Error'; signer = ''; error = $_.Exception.Message }
     }
-    [pscustomobject]@{ path = $p; status = [string]$s.Status; signer = $n }
 }
 $json = ConvertTo-Json -InputObject @($r) -Compress -Depth 3
 [IO.File]::WriteAllText($OutFile, $json, (New-Object Text.UTF8Encoding $false))
@@ -33,7 +38,7 @@ $json = ConvertTo-Json -InputObject @($r) -Compress -Depth 3
 
 @dataclass(frozen=True)
 class Signature:
-    status: str   # Valid, NotSigned, HashMismatch, UnknownError, ...
+    status: str   # Valid, NotSigned, HashMismatch, UnknownError, Error(조회 중 예외), Missing
     signer: str
 
     @property
