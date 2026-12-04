@@ -55,17 +55,27 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/release-notes
       - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist/
-      - name: GitHub Release 생성
+      - name: GitHub Release 생성 (영어 노트 .github/release-notes/<태그>.md + 설치 안내)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ver="${GITHUB_REF_NAME#v}"
+          notes="$RUNNER_TEMP/notes.md"
+          if [ -f ".github/release-notes/${GITHUB_REF_NAME}.md" ]; then
+            cat ".github/release-notes/${GITHUB_REF_NAME}.md" > "$notes"
+            printf '\n' >> "$notes"
+          else
+            : > "$notes"
+          fi
+          printf '## Install\n\n`uv tool install baro==%s` or `pip install baro==%s`\n\nPyPI: https://pypi.org/project/baro/%s/\n' "$ver" "$ver" "$ver" >> "$notes"
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "baro ${GITHUB_REF_NAME}" \
-            --notes "PyPI: https://pypi.org/project/baro/${GITHUB_REF_NAME#v}/
-
-          설치: \`uv tool install baro\` 또는 \`pip install baro\`"
+            --notes-file "$notes"
