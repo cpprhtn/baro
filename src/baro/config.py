@@ -35,7 +35,13 @@ class BaroConfig:
     commands: dict[str, str] = field(default_factory=dict)  # [project.scripts] → run.cmd <이름>
     service: dict = field(default_factory=dict)             # [tool.baro.service] (기본값 채움)
     tkinter: bool | str = "auto"  # "auto" = 앱 코드나 진입 모듈 import가 tkinter를 쓰면 넣음, true = 항상, false = 안 넣음
+    utf8_mode: bool = False     # true = 번들 python을 항상 -X utf8(UTF-8 모드)로 실행. 인코딩 없이 파일을 여는 패키지가 cp949에서 깨질 때
     vc_runtime: str = "bundle"  # "bundle" = 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 세트를 runtime\에 넣음, "system" = 대상 PC 설치에 맡김
+
+    @property
+    def python_flags(self) -> list[str]:
+        """번들 python을 실행하는 모든 곳(launch.cmd, run.cmd, 서비스 자식, 장비 헬스체크·pre_start)에 붙는 옵션."""
+        return ["-X", "utf8"] if self.utf8_mode else []
 
     @property
     def service_spec(self) -> dict:
@@ -127,13 +133,16 @@ def load_config(project_dir: Path) -> BaroConfig:
     vc_runtime = str(tool.get("vc_runtime", "bundle"))
     if vc_runtime not in ("bundle", "system"):
         raise BaroError("config", f'[tool.baro] vc_runtime은 "bundle" 또는 "system"이어야 합니다(받은 값: "{vc_runtime}").')
+    utf8_mode = tool.get("utf8_mode", False)
+    if not isinstance(utf8_mode, bool):
+        raise BaroError("config", f"[tool.baro] utf8_mode는 true 또는 false입니다(받은 값: {utf8_mode!r}).")
     tkinter = tool.get("tkinter", "auto")
     if tkinter not in (True, False, "auto"):
         raise BaroError("config", f'[tool.baro] tkinter는 true, false, "auto" 중 하나입니다(받은 값: {tkinter!r}).')
     return BaroConfig(project_dir=project_dir, name=name, version=str(version), app_id=app_id,
                       python=python, entry=entry, profile=profile,
                       prune_tests=bool(tool.get("prune_tests", True)), exclude=exclude,
-                      health=health, data_schema=data_schema, vc_runtime=vc_runtime, tkinter=tkinter,
+                      health=health, data_schema=data_schema, vc_runtime=vc_runtime, tkinter=tkinter, utf8_mode=utf8_mode,
                       args=list(args), commands=commands, service=service)
 
 

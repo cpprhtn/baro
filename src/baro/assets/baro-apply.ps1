@@ -62,7 +62,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.2.1'
+$ScriptVersion = '0.2.2'
 if ($Json) {
     # 기계가 읽는 출력은 UTF-8로 고정(PowerShell 5.1 기본은 콘솔 코드 페이지, 예: CP949)
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -478,6 +478,13 @@ function Expand-Staging($Pkg) {
     return $staging
 }
 
+function Get-PyFlags([string]$Dir) {
+    # [tool.baro] utf8_mode: 번들 python 실행 옵션. 서명된 app\__baro_pyflags__.txt에서 허용한 값만 쓴다.
+    $f = Join-Path $Dir 'app\__baro_pyflags__.txt'
+    if ((Test-Path -LiteralPath $f) -and ([IO.File]::ReadAllText($f).Trim() -eq '-X utf8')) { return '-X utf8 ' }
+    return ''
+}
+
 function Invoke-HealthCheck([string]$Dir, $Manifest) {
     $h = Get-Field $Manifest 'health' $null
     $type = [string](Get-Field $h 'type' 'none')
@@ -497,7 +504,7 @@ function Invoke-HealthCheck([string]$Dir, $Manifest) {
 
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $py
-    $psi.Arguments = '-B -c "' + $code + '"'
+    $psi.Arguments = (Get-PyFlags $Dir) + '-B -c "' + $code + '"'
     $psi.WorkingDirectory = $Dir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -593,7 +600,8 @@ function Write-RootScripts {
             "call `"$rel\launch.cmd`" %*")
         # 관리 명령: run.cmd <명령> [인자] / run.cmd -m <모듈> [인자]
         'run.cmd' = @('@echo off', 'rem baro: run a management command of the current version (run.cmd <command> [args] / run.cmd -m <module> [args])') + $head + @($recover, $ver,
-            "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_cmd__.py`" %*", 'exit /b %ERRORLEVEL%')
+            'set "BARO_PYFLAGS="', "if exist `"$rel\app\__baro_pyflags__.txt`" set /p BARO_PYFLAGS=<`"$rel\app\__baro_pyflags__.txt`"",
+            "`"$rel\runtime\python.exe`" %BARO_PYFLAGS% -B `"$rel\app\__baro_cmd__.py`" %*", 'exit /b %ERRORLEVEL%')
         # 작업 스케줄러가 부르는 서비스 호스트. 복구는 하지 않는다(서비스 계정은 루트에 쓸 수 없음).
         'launch-service.cmd' = @('@echo off', 'rem baro: service host started by Task Scheduler (no recovery: the service account cannot write the root)') + $head + @(
             'set "BARO_WATCH_PARENT=1"', $ver, "`"$rel\runtime\python.exe`" -B `"$rel\app\__baro_service__.py`" serve", 'exit /b %ERRORLEVEL%')

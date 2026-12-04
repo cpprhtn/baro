@@ -222,7 +222,7 @@ function Invoke-PreStart([string]$Ver, $Args2) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = Join-Path $rel 'runtime\python.exe'
     $quoted = @($Args2 | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })
-    $psi.Arguments = "-B `"$(Join-Path $rel 'app\__baro_cmd__.py')`" " + ($quoted -join ' ')
+    $psi.Arguments = (Get-PyFlags $rel) + "-B `"$(Join-Path $rel 'app\__baro_cmd__.py')`" " + ($quoted -join ' ')
     $psi.WorkingDirectory = Join-Path $Root 'data'
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
@@ -380,7 +380,8 @@ function Invoke-ServiceAction {
             if (-not $cur) { Complete-Action 17 '설치되지 않은 앱 루트입니다.' }
             $rel = Join-Path $Releases $cur
             Write-Host "감독기를 콘솔에서 실행합니다(Ctrl+C로 정지): $(Get-Field (Get-InstalledManifest) 'app_id' '') $cur"
-            & (Join-Path $rel 'runtime\python.exe') -B (Join-Path $rel 'app\__baro_service__.py') foreground
+            $fl = @((Get-PyFlags $rel).Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+            & (Join-Path $rel 'runtime\python.exe') @fl -B (Join-Path $rel 'app\__baro_service__.py') foreground
             exit $LASTEXITCODE
         }
         default { Complete-Action 2 "service 다음에는 install|start|stop|status|uninstall|run 중 하나가 필요합니다." }

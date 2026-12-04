@@ -4,7 +4,7 @@
 
 인터넷도 Python도 없는 현장 PC(공장 장비, 검사 PC, 내부망 업무 PC)에 Python 앱을 배포하면 문제가 반복됩니다. 개발 PC에서는 되는데 현장에서는 DLL이 없다고 뜨고, 보안팀은 서명 없는 실행 파일 수천 개를 승인해야 하며, 반입 중에 파일이 바뀌어도 알 방법이 없습니다. baro는 `pyproject.toml`과 `uv.lock`에서 **검증된 폴더 번들**을 만들어 이 문제를 빌드 단계에서 막습니다.
 
-> **상태: v0.2.1 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업), GUI 툴킷(Qt·tkinter) 지원이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
+> **상태: v0.2.2 (pre-alpha).** 빌드, 업데이트 패키지, 장비 쪽 설치·적용·롤백, 서버 모드(서비스·예약 작업), GUI 툴킷(Qt·tkinter) 지원이 있습니다. API와 출력 형식은 바뀔 수 있습니다. 빌드 PC와 현장 PC 모두 Windows 10/11 x64입니다.
 
 ## 설치
 
@@ -30,6 +30,7 @@ profile = "gui"               # gui | service | job (자동 감지하지 않음)
 # data_schema = 1             # 데이터 형식이 바뀌면 올린다(낮아지는 롤백은 장비에서 막힘)
 # vc_runtime = "bundle"       # 번들 밖 VC++ 의존이 있으면 빌드 PC의 VC++ 런타임을 번들에 넣음. "system"이면 대상 PC 설치에 맡김
 # tkinter = "auto"            # 앱이 tkinter를 쓰면 python.org 정식 배포본에서 넣음. true = 항상, false = 안 넣음
+# utf8_mode = false           # true면 번들 python을 항상 UTF-8 모드(-X utf8)로 실행. 아래 "알 수 없는 인코딩 오류" 참고
 # args = ["myapi.app:app", "--port", "8000"]  # entry 실행 인자 앞에 붙는 고정 인자
 ```
 
@@ -222,6 +223,7 @@ baro-apply.cmd schedule install -Root C:\apps\train -Daily 02:00           # 예
   - **Qt 5(PyQt5·PySide2)를 한글 경로에 두면** Qt가 자기 위치를 깨뜨려 "no Qt platform plugin" 오류 창에서 멈춥니다. baro 진입점이 그럴 때만 `QT_PLUGIN_PATH`를 지정해 피합니다. Qt 6은 해당하지 않습니다. PyQt5는 GPL 또는 유료 상용 라이선스이니, 사내 배포가 아니면 LGPL인 PySide6를 검토하세요.
   - **tkinter**는 embeddable 런타임에 없어서 필요할 때 python.org 정식 배포 zip(`python-<버전>-amd64.zip`, 약 33MB, 캐시)에서 가져옵니다. 번들은 3~8MB 커집니다. 오프라인 빌드는 그 zip을 `--python-full-zip`으로 지정하세요. Matplotlib의 TkAgg처럼 실행 중에 고르는 경우는 감지하지 못하니 `tkinter = true`로 두세요.
 - **embeddable에 없는 표준 모듈**: venv·ensurepip·idlelib는 넣지 않습니다.
+- **알 수 없는 인코딩 오류(`UnicodeDecodeError: 'cp949'`)**: 인코딩을 지정하지 않고 파일을 여는 패키지는 한국어 Windows에서 cp949로 읽다가 깨집니다(예: Airflow는 `import`부터 실패). `[tool.baro] utf8_mode = true`로 두면 baro가 번들 python을 실행하는 모든 곳(launch.cmd, 장비의 run.cmd, 서비스·예약 작업, 헬스체크, `pre_start`)에서 UTF-8 모드로 실행합니다. 빌드의 스모크 테스트도 같은 조건으로 돌고, 이 오류로 실패하면 이 설정을 알려 줍니다. multiprocessing 자식에는 자동으로 이어지지만, 앱이 `sys.executable`로 직접 띄우는 하위 프로세스에는 `-X utf8`을 직접 넘겨야 합니다. Python 3.15부터는 UTF-8 모드가 기본값입니다.
 - **`.pth`의 import 줄**(예: pywin32의 `import pywin32_bootstrap`)은 baro 진입점과 multiprocessing 자식에서 실행됩니다. 앱이 `sys.executable`로 직접 띄우는 하위 프로세스에서는 실행되지 않으므로, pywin32라면 거기서 `pywintypes`를 먼저 import하세요. 빌드 경고로 알려 줍니다.
 
 ## 아직 안 되는 것

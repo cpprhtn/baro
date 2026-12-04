@@ -22,9 +22,11 @@ ARGS = {args}   # [tool.baro] args: 실행 인자 앞에 붙는다
 {entry_code}"""
 
 _LAUNCH_CMD = {
-    "console": '@echo off\r\n"%~dp0runtime\\python.exe" -B "%~dp0app\\__baro_main__.py" %*\r\nexit /b %ERRORLEVEL%\r\n',
-    "gui": '@echo off\r\nstart "" "%~dp0runtime\\pythonw.exe" -B "%~dp0app\\__baro_main__.py" %*\r\n',
+    "console": '@echo off\r\n"%~dp0runtime\\python.exe" {flags}-B "%~dp0app\\__baro_main__.py" %*\r\nexit /b %ERRORLEVEL%\r\n',
+    "gui": '@echo off\r\nstart "" "%~dp0runtime\\pythonw.exe" {flags}-B "%~dp0app\\__baro_main__.py" %*\r\n',
 }
+# 번들 python 실행 옵션(예: -X utf8). 장비 run.cmd·감독기·헬스체크·pre_start가 실행할 때 읽는다.
+PYFLAGS_FILE = "__baro_pyflags__.txt"
 
 
 def prune(cfg: BaroConfig, site_packages: Path) -> dict:
@@ -72,8 +74,12 @@ def write_entry(cfg: BaroConfig, bundle: Path) -> None:
     (app / "__baro_cmd__.py").write_text(cmd, encoding="utf-8")
     if cfg.profile in ("service", "job"):   # 서비스·예약 작업 감독기(stdlib + ctypes)
         (app / "__baro_service__.py").write_text(_asset("baro_service.py"), encoding="utf-8")
+    flags = cfg.python_flags
+    if flags:
+        (app / PYFLAGS_FILE).write_bytes(" ".join(flags).encode("ascii"))   # 줄바꿈 없음(cmd set /p로 읽음)
     kind = "gui" if cfg.profile == "gui" else "console"
-    (bundle / "launch.cmd").write_bytes(_LAUNCH_CMD[kind].encode("ascii"))
+    launch = _LAUNCH_CMD[kind].replace("{flags}", "".join(f + " " for f in flags))
+    (bundle / "launch.cmd").write_bytes(launch.encode("ascii"))
 
 
 def compile_bytecode(bundle: Path, dirs: list[Path] | None = None) -> dict:

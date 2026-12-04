@@ -29,14 +29,17 @@ def _smoke(cfg, bundle: Path) -> dict:
     code = pyscan.addsitedir_code() + f"import importlib; importlib.import_module({cfg.entry_module!r})"
     if cfg.entry_func:
         code += f"; getattr(importlib.import_module({cfg.entry_module!r}), {cfg.entry_func!r})"
-    p = subprocess.run([str(bundle / "runtime" / "python.exe"), "-B", "-c", code],
+    p = subprocess.run([str(bundle / "runtime" / "python.exe"), *cfg.python_flags, "-B", "-c", code],
                        capture_output=True, cwd=bundle, env=clean_env(), timeout=300)
     after = _snapshot(bundle)
     writes = sorted(set(after) - set(before)) + sorted(k for k in before if k in after and before[k] != after[k])
     if p.returncode != 0:
         err = decode(p.stderr)[-2000:]
         hint = "진입 모듈 import가 실패했습니다."
-        if _TK_MISSING.search(err):
+        if "UnicodeDecodeError" in err and "cp949" in err.lower() and not cfg.utf8_mode:
+            hint += (" 패키지가 인코딩을 지정하지 않고 파일을 읽어 한국어 Windows 기본 인코딩(cp949)으로 깨졌습니다. "
+                     "[tool.baro] utf8_mode = true로 두면 번들 python이 항상 UTF-8 모드로 실행됩니다.")
+        elif _TK_MISSING.search(err):
             hint += ' tkinter가 필요합니다. [tool.baro] tkinter = "auto"(기본) 또는 true로 두세요.'
         elif "DLL load failed" in err:
             hint += " 네이티브 DLL을 찾지 못했습니다. 리포트의 deps(번들 밖 의존 DLL)를 확인하세요."

@@ -38,6 +38,7 @@ def build_manifest(cfg: BaroConfig, bundle: Path, *, runtime_info: dict, uv_lock
         "health": cfg.health_spec,
         "data_schema": cfg.data_schema,
         "args": list(cfg.args),
+        "python_flags": cfg.python_flags,        # 기록용. 장비는 서명된 app\__baro_pyflags__.txt를 읽는다
         "commands": dict(cfg.commands),          # run.cmd <이름> → module:func
         "service": cfg.service_spec,             # 서비스·예약 작업 감독기와 장비 쪽 apply가 읽는다
         "python": {"version": cfg.python, "source": "python.org embeddable",

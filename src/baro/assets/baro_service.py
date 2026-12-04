@@ -250,10 +250,19 @@ def load_config() -> tuple[dict, dict]:
     return cfg, m
 
 
+def python_flags() -> list[str]:
+    """[tool.baro] utf8_mode 등 번들 python 실행 옵션(app\\__baro_pyflags__.txt). 허용한 옵션만 쓴다."""
+    f = BUNDLE / "app" / "__baro_pyflags__.txt"
+    if not f.exists():
+        return []
+    flags = f.read_text(encoding="ascii").split()
+    return flags if flags == ["-X", "utf8"] else []
+
+
 def child_command() -> list[str]:
     if os.environ.get("BARO_SERVICE_CHILD"):             # 시험용: JSON 배열
         return json.loads(os.environ["BARO_SERVICE_CHILD"])
-    return [str(BUNDLE / "runtime" / "python.exe"), "-u", "-B", str(BUNDLE / "app" / "__baro_main__.py")]
+    return [str(BUNDLE / "runtime" / "python.exe"), *python_flags(), "-u", "-B", str(BUNDLE / "app" / "__baro_main__.py")]
 
 
 class Supervisor:
