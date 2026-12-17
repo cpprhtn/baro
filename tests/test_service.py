@@ -281,7 +281,7 @@ def test_generated_entry_files_compile(tmp_path):
 
 def test_device_scripts_parse_in_powershell(tmp_path):
     """장비 쪽 스크립트를 키트와 같은 UTF-8 BOM으로 저장해 PowerShell 5.1 파서로 검사."""
-    for name in ("baro-apply.ps1", "baro-service.ps1"):
+    for name in ("baro-apply.ps1", "baro-service.ps1", "baro-update.ps1"):
         src = resources.files("baro").joinpath(f"assets/{name}").read_text(encoding="utf-8-sig")
         f = tmp_path / name
         f.write_text(src, encoding="utf-8-sig")
@@ -289,3 +289,25 @@ def test_device_scripts_parse_in_powershell(tmp_path):
               "',[ref]$t,[ref]$e); if ($e.Count) { $e | % { $_.Message + ' @ ' + $_.Extent.StartLineNumber }; exit 1 }")
         r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
         assert r.returncode == 0, (name, r.stdout.decode("utf-8", "replace"))
+
+
+def test_state_write_survives_reader_and_odd_log_names(tmp_path, monkeypatch):
+    # 읽는 쪽이 삭제 공유 없이 service.json을 열고 있으면 os.replace가 실패한다 → 감독기가 죽지 않고 False
+    import importlib.util
+    monkeypatch.setenv("BARO_SERVICE_ROOT", str(tmp_path))
+    spec = importlib.util.spec_from_file_location("baro_service_under_test", SUP)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    p = tmp_path / "service.json"
+    assert m.write_json(p, {"a": 1})
+    with open(p, "rb"):                      # Python open = FILE_SHARE_READ|WRITE (DELETE 없음)
+        assert m.write_json(p, {"a": 2}) is False
+    assert m.write_json(p, {"a": 3}) and json.loads(p.read_text(encoding="utf-8"))["a"] == 3
+    # 손으로 만든 다른 이름의 로그 파일이 있어도 조각 번호 계산이 죽지 않는다
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "service-20260101.foo.log").write_text("x", encoding="utf-8")
+    (tmp_path / "logs" / "service-20260101.0002.log").write_text("x", encoding="utf-8")
+    sink = m.LogSink("service", dict(m.DEFAULTS), echo=False)
+    assert [q.name for q in sink._parts("20260101")] == ["service-20260101.0002.log"]
+    sink._open("20260101")
+    sink.close()

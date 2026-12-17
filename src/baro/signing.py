@@ -72,20 +72,18 @@ def public_key_of(key_path: Path) -> str:
 
 
 def verify_blob(data: bytes, sig_b64: str, blob_b64: str) -> bool:
-    """CNG blob 형식 공개키로 검증(신뢰 키 변경 문서용)."""
-    raw = base64.b64decode(blob_b64.strip())
-    if len(raw) != 72 or raw[:4] != b"ECS1":
-        return False
-    pub = ec.EllipticCurvePublicNumbers(int.from_bytes(raw[8:40], "big"), int.from_bytes(raw[40:72], "big"),
-                                        ec.SECP256R1()).public_key()
-    sig = base64.b64decode(sig_b64.strip())
-    if len(sig) != 64:
-        return False
+    """CNG blob 형식 공개키로 검증(신뢰 키 변경 문서·채널 인덱스용). 형식이 깨진 서명·키도 예외 대신 False."""
     try:
+        raw = base64.b64decode(blob_b64.strip(), validate=True)
+        sig = base64.b64decode(sig_b64.strip(), validate=True)
+        if len(raw) != 72 or raw[:4] != b"ECS1" or len(sig) != 64:
+            return False
+        pub = ec.EllipticCurvePublicNumbers(int.from_bytes(raw[8:40], "big"), int.from_bytes(raw[40:72], "big"),
+                                            ec.SECP256R1()).public_key()
         pub.verify(encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")),
                    data, ec.ECDSA(hashes.SHA256()))
         return True
-    except InvalidSignature:
+    except (InvalidSignature, ValueError, AttributeError):
         return False
 
 
@@ -134,7 +132,10 @@ def sign(data: bytes, key_path: Path) -> str:
 
 def verify(data: bytes, sig_b64: str, pub_pem: Path) -> bool:
     pub = serialization.load_pem_public_key(pub_pem.read_bytes())
-    raw = base64.b64decode(sig_b64.strip())
+    try:
+        raw = base64.b64decode(sig_b64.strip(), validate=True)
+    except ValueError:      # 깨진 manifest.sig: traceback 대신 '서명 불일치'
+        return False
     if len(raw) != 64:
         return False
     der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))

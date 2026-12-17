@@ -1,4 +1,4 @@
-# baro-service.ps1 — baro-apply.ps1이 dot-source한다(단독 실행하지 않음). PowerShell 5.1.
+﻿# baro-service.ps1 — baro-apply.ps1이 dot-source한다(단독 실행하지 않음). PowerShell 5.1.
 # 서버 모드: 작업 스케줄러 + 번들의 감독기(app\__baro_service__.py). 예약 작업: 같은 감독기의 once 모드.
 #
 #   baro-apply.cmd service install   -Root C:\apps\api [-Account NetworkService|LocalService|SYSTEM|Interactive|<로컬 사용자>] [-FirewallPort 8000]
@@ -33,6 +33,7 @@ function Get-TaskName([string]$Kind) {
     $app = [string](Get-Field (Get-InstalledManifest) 'app_id' 'app')
     $h = (Get-BytesSha256Hex ([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant()))).Substring(0, 8)
     if ($Kind -eq 'job') { return "$app-$h-job" }
+    if ($Kind -eq 'update') { return "$app-$h-update" }
     return "$app-$h"
 }
 
@@ -48,7 +49,12 @@ function Save-ServiceState($State) { Set-FileAtomic $ServiceStateFile (ConvertTo
 function Read-RunState([string]$Name) {
     $p = Join-Path $RunDir $Name
     if (-not (Test-Path -LiteralPath $p)) { return $null }
-    try { return ConvertFrom-JsonBytes ([IO.File]::ReadAllBytes($p)) } catch { return $null }
+    # 감독기가 이 파일을 os.replace로 바꾸는 순간과 겹쳐도 그쪽이 실패하지 않게 삭제 공유(FILE_SHARE_DELETE)로 연다
+    try {
+        $fs = [IO.File]::Open($p, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete')
+        try { $ms = New-Object IO.MemoryStream; $fs.CopyTo($ms) } finally { $fs.Dispose() }
+        return ConvertFrom-JsonBytes $ms.ToArray()
+    } catch { return $null }
 }
 
 function Get-SupervisorProcess {
@@ -87,6 +93,7 @@ function Invoke-Icacls([string[]]$IcaclsArgs) {
 function Set-RootAcl([string]$Sid) {
     # 일반 사용자가 쓸 수 있는 폴더를 서비스 계정으로 실행하면 권한 상승 통로가 된다 → 상속을 끊고 다시 준다.
     $admins = '*S-1-5-32-544'; $system = '*S-1-5-18'; $users = '*S-1-5-32-545'; $svc = "*$Sid"
+    Assert-NoReparsePoints @('data', 'logs', 'run')   # 서비스 계정이 쓰는 폴더에 심은 링크로 관리자의 icacls가 다른 곳을 바꾸지 않게
     Invoke-Icacls @($Root, '/setowner', $admins, '/T', '/C', '/Q')
     Invoke-Icacls @($Root, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F",
         "${svc}:(OI)(CI)RX", "${users}:(OI)(CI)RX", '/Q')
@@ -113,7 +120,16 @@ function Assert-ServiceRoot($Acct) {
     }
     $profiles = [IO.Path]::GetFullPath((Join-Path $env:SystemDrive 'Users')).TrimEnd('\') + '\'
     if ($Acct.harden -and ($Root + '\').StartsWith($profiles, [StringComparison]::OrdinalIgnoreCase)) {
-        Complete-Action 2 "사용자 프로필 아래($Root)는 서비스 루트로 쓰지 않습니다. C:\apps\<앱> 또는 C:\ProgramData\<앱>으로 옮겨 설치하세요."
+        Complete-Action 2 "사용자 프로필 아래($Root)는 서비스 루트로 쓰지 않습니다. C:\Program Files\<앱> 또는 C:\ProgramData\<앱>으로 옮겨 설치하세요."
+    }
+    if ($Acct.harden) {
+        # 루트 자체를 강화해도, 상위 폴더 이름을 바꾸고 같은 경로에 가짜 트리를 만들면 작업이 그 파일을 실행한다
+        $anc = Find-RenamableAncestor $Root -SkipSelf   # 루트는 곧 Set-RootAcl로 강화
+        if ($anc) {
+            Complete-Action 20 ("다른 계정이 '$anc' 폴더의 이름을 바꾸거나 지울 수 있어, 같은 경로에 가짜 앱 폴더를 만들면 서비스 계정이 그 파일을 실행합니다. " +
+                "앱 루트를 C:\Program Files\<앱>이나 C:\ProgramData\<앱>으로 옮기거나, 관리자 PowerShell에서 그 폴더의 권한을 강화하세요: " +
+                "icacls `"$anc`" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX")
+        }
     }
 }
 
@@ -262,7 +278,7 @@ function Invoke-ServiceSwitch([string]$From, [string]$To, [bool]$RunPreStart, [b
         }
     }
     Switch-Current $From $To
-    Write-RootScripts
+    Write-RootLauncher
     $mlock.Dispose()
     $h = Start-AppService $To
     if ($h.ok) { return "서비스 재시작($stopped → $($h.detail))." }
@@ -273,7 +289,7 @@ function Invoke-ServiceSwitch([string]$From, [string]$To, [bool]$RunPreStart, [b
     $mlock = Open-MaintenanceLock
     [void](Stop-AppService)
     Switch-Current $To $From
-    Write-RootScripts
+    Write-RootLauncher
     $mlock.Dispose()
     $old = Start-AppService $From
     $Result.to = $From
@@ -298,7 +314,7 @@ function Invoke-ServiceAction {
             if (Get-SupervisorProcess) {   # 재설치(계정·설정 변경): 기존 감독기를 정상 정지한 뒤 새 설정으로 시작
                 Add-Warning "실행 중이던 서비스를 정지하고 다시 등록합니다($(Stop-AppService))."
             }
-            Write-RootScripts
+            Write-RootLauncher
             if ($acct.harden) { Set-RootAcl $acct.sid }
             $triggers = @((New-ScheduledTaskTrigger -AtStartup),
                 (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)))
@@ -409,7 +425,7 @@ function Invoke-ScheduleAction {
                 $trigger = New-ScheduledTaskTrigger -AtStartup; $desc = '부팅 시'
             } else { Complete-Action 2 '-Daily HH:mm, -EveryMinutes N, -AtStartup 중 하나가 필요합니다.' }
             $lock = Open-Lock
-            Write-RootScripts
+            Write-RootLauncher
             if ($acct.harden) { Set-RootAcl $acct.sid }
             $name = Register-BaroTask 'job' $acct @($trigger)
             $state = Read-ServiceState

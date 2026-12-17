@@ -17,6 +17,7 @@ import ctypes
 import json
 import msvcrt
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -83,18 +84,29 @@ def _new_job() -> int:
     info = _EXT_LIMIT()
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     if not k32.SetInformationJobObject(job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        err = ctypes.get_last_error()
+        k32.CloseHandle(job)
+        raise ctypes.WinError(err)
     return job
 
 
 def _spawn_in_job(cmd: list[str], env: dict, cwd: Path) -> tuple[subprocess.Popen, int]:
     """일시 정지로 띄워 Job에 넣은 뒤 재개한다(Job 밖에서 손자 프로세스가 생기는 틈이 없게)."""
     job = _new_job()
-    p = subprocess.Popen(cmd, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW | CREATE_SUSPENDED)
+    try:
+        p = subprocess.Popen(cmd, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW | CREATE_SUSPENDED)
+    except BaseException:
+        k32.CloseHandle(job)
+        raise
     if not k32.AssignProcessToJobObject(job, int(p._handle)):
         err = ctypes.get_last_error()
         p.kill()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        k32.CloseHandle(job)
         raise ctypes.WinError(err)
     ntdll.NtResumeProcess(int(p._handle))
     return p, job
@@ -106,10 +118,20 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def write_json(path: Path, data: dict) -> None:
+def write_json(path: Path, data: dict) -> bool:
+    """상태 파일 쓰기. 읽는 쪽(service status, 백신 등)이 삭제 공유 없이 잠깐 열고 있으면 os.replace가
+    PermissionError로 실패한다. 잠깐 다시 해 보고, 그래도 안 되면 포기한다: 상태 파일 하나 때문에
+    감독기가 오류로 끝나며 앱을 죽이지 않게(다음 상태 변화 때 다시 쓴다)."""
+    text = json.dumps(data, ensure_ascii=False, indent=1)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    for i in range(8):
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            time.sleep(0.05 * (i + 1))
+    return False
 
 
 class FileLock:
@@ -157,6 +179,9 @@ def maintenance_in_progress() -> bool:
 
 # ---------------------------------------------------------------- 로그
 
+_PART_NO = re.compile(r"[0-9]{1,9}")
+
+
 class LogSink:
     """날짜별·크기별 조각 로그. 하루 총량을 넘으면 그날 가장 오래된 조각부터 지운다(최근 기록 보존)."""
 
@@ -172,7 +197,9 @@ class LogSink:
         self._prune_old()
 
     def _parts(self, day: str) -> list[Path]:
-        return sorted(LOGS.glob(f"{self.prefix}-{day}.*.log"))
+        # <prefix>-<날짜>.<번호>.log만(손으로 만든 다른 이름의 파일이 있어도 감독기가 죽지 않게), 번호 순
+        parts = [p for p in LOGS.glob(f"{self.prefix}-{day}.*.log") if _PART_NO.fullmatch(p.name.rsplit(".", 2)[-2])]
+        return sorted(parts, key=lambda p: int(p.name.rsplit(".", 2)[-2]))
 
     def _open(self, day: str) -> None:
         if self.f:
@@ -287,10 +314,11 @@ class Supervisor:
         self.sink.write(f"[baro] {msg}")
 
     def state(self, status: str, **extra) -> None:
-        write_json(RUN / ("last-job.json" if self.mode == "once" else "service.json"), {
+        if not write_json(RUN / ("last-job.json" if self.mode == "once" else "service.json"), {
             "status": status, "mode": self.mode, "app_id": self.app_id, "version": self.version,
             "pid": os.getpid(), "child_pid": self.child.pid if self.child else None, "nonce": self.nonce,
-            "restarts": self.restarts, "updated": _now(), **extra})
+            "restarts": self.restarts, "updated": _now(), **extra}):
+            self.log(f"상태 파일(run\\service.json)을 쓰지 못했습니다(다른 프로세스가 열고 있음). 상태: {status}")
 
     def stop_requested(self) -> bool:
         if self.stopping:

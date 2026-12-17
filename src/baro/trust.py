@@ -47,7 +47,8 @@ def make_statement(sign_key: Path, out: Path, *, add: list[Path] = (), revoke: l
         blob = _blob_from(str(p))
         if not blob:
             raise BaroError("usage", f"추가할 공개키를 읽을 수 없습니다: {p}", hint="`baro keygen`이 만든 .pub.pem을 지정하세요.")
-        adds.append({"id": signing.key_id(blob), "key": blob})
+        if signing.key_id(blob) not in {a["id"] for a in adds}:   # 같은 키를 두 번 지정해도 한 번만
+            adds.append({"id": signing.key_id(blob), "key": blob})
     revokes = []
     for r in revoke:
         blob = _blob_from(r)
@@ -57,8 +58,12 @@ def make_statement(sign_key: Path, out: Path, *, add: list[Path] = (), revoke: l
         revokes.append(rid)
     if {a["id"] for a in adds} & set(revokes):
         raise BaroError("usage", "같은 키를 추가와 폐기에 동시에 지정했습니다.")
+    seq = int(seq if seq is not None else time.time())
+    if seq <= 0:
+        raise BaroError("usage", f"seq는 양수여야 합니다: {seq}")
+    revokes = list(dict.fromkeys(revokes))
     stmt = {"schema_version": 1, "type": "baro-trust", "app_id": app_id,
-            "seq": int(seq if seq is not None else time.time()),
+            "seq": seq,
             "add": adds, "revoke": revokes, "note": note,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     payload = json.dumps(stmt, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8")

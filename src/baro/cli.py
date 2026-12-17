@@ -93,13 +93,39 @@ def cmd_pack(args) -> int:
     return 0
 
 
+def cmd_publish(args) -> int:
+    from .publish import publish
+    r = publish(Path(args.package), Path(args.channel), Path(args.sign_key), seq=args.seq)
+    prev = r["previous"]
+    _out(args, r, [f"채널: {r['channel']}",
+                   f"  {r['app_id']} {r['version']} (seq {r['seq']})" + (f" ← 이전 {prev['version']} (seq {prev['seq']})" if prev else " (첫 게시)"),
+                   f"  인덱스: {r['index']}",
+                   "  이 채널을 구독한 장비가 다음 확인 때 가져갑니다(baro-apply update)."])
+    return 0
+
+
+def cmd_fleet(args) -> int:
+    from .fleet import fleet
+    r = fleet(Path(args.reports), channel=Path(args.channel) if args.channel else None, stale_hours=args.stale_hours,
+              pubkeys=[Path(p) for p in args.pubkey] if args.pubkey else None)
+    human = [f"{'PC':<20} {'앱':<18} {'버전':<10} {'채널':<10} {'마지막 확인':<17} 상태"]
+    for row in r["rows"]:
+        human.append(f"{row['computer'][:20]:<20} {row['app_id'][:18]:<18} {row['current'][:10]:<10} "
+                     f"{(row['channel_version'] or '-')[:10]:<10} {row['last_check'][:16]:<17} {', '.join(row['flags']) or '정상'}")
+    human.append(f"PC {r['count']}대: 정상 {r['ok']}, 확인 필요 {r['count'] - r['ok']}" + (f", 읽지 못한 보고 {len(r['bad_files'])}개" if r["bad_files"] else ""))
+    human += [f"경고: {w}" for w in r["warnings"]]
+    _out(args, r, human)
+    return 0 if r["ok"] == r["count"] else 1
+
+
 def cmd_apply_kit(args) -> int:
     from .applykit import make_kit
     r = make_kit([Path(p) for p in args.pubkey], Path(args.out), cert_thumbprint=args.cert_thumbprint,
                  timestamp_url=args.timestamp_url)
     _out(args, r, [f"apply 키트: {r['kit']}", f"  파일: {', '.join(r['files'])}",
                    f"  신뢰 키 ID: {', '.join(r['key_ids'])}", f"  스크립트 서명: {r['script_signature']}",
-                   "  이 폴더를 장비의 신뢰할 수 있는 위치에 한 번 복사하세요. 사용법은 README.txt."])
+                   "  이 폴더를 장비의 신뢰할 수 있는 위치에 한 번 복사하세요. 사용법은 README.txt."]
+         + [f"경고: {w}" for w in r["warnings"]])
     return 0
 
 
@@ -155,6 +181,20 @@ def main(argv: list[str] | None = None) -> int:
     pk.add_argument("--trust", help="함께 넣을 신뢰 키 변경 문서(baro trust 결과). 장비가 apply 때 먼저 적용")
     pk.set_defaults(func=cmd_pack)
 
+    pub = sub.add_parser("publish", help="업데이트 패키지를 채널 폴더(공유)에 올리고 서명된 채널 인덱스 쓰기(장비 자동 업데이트용)")
+    pub.add_argument("package", help="baro pack이 만든 zip")
+    pub.add_argument("--channel", required=True, help=r"채널 폴더(예: \\nas\baro\my-app\all). 링은 폴더를 나눠서")
+    pub.add_argument("--sign-key", required=True, help="패키지를 서명한 것과 같은 개인키 PEM")
+    pub.add_argument("--seq", type=int, help="인덱스 순번(기본: 현재 시각). 채널의 이전 값보다 커야 함")
+    pub.set_defaults(func=cmd_publish)
+
+    fl = sub.add_parser("fleet", help="장비 상태 보고(update -ReportTo 폴더)를 모아 표로")
+    fl.add_argument("reports", help="보고 폴더")
+    fl.add_argument("--channel", help="채널 폴더. 주면 채널 버전보다 뒤처진 PC를 표시")
+    fl.add_argument("--stale-hours", type=float, default=24, help="이 시간보다 오래 보고가 없으면 '오래됨'(기본 24)")
+    fl.add_argument("--pubkey", action="append", help="채널 인덱스를 확인할 공개키 PEM(장비 키트와 같은 키, 여러 번 가능)")
+    fl.set_defaults(func=cmd_fleet)
+
     ak = sub.add_parser("apply-kit", help="장비에 한 번 설치할 apply 키트(스크립트 + 공개키) 생성")
     ak.add_argument("--pubkey", required=True, action="append",
                     help="장비가 믿을 공개키 PEM(baro keygen의 .pub.pem). 여러 번 지정 가능(평소 키 + 오프라인 예비 키 권장)")
@@ -180,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--out", required=True, help="출력 파일(.trust.json)")
     t.set_defaults(func=cmd_trust)
 
-    for p in (b, v, pk, ak, k, t):
+    for p in (b, v, pk, pub, fl, ak, k, t):
         p.add_argument("--json", action="store_true", help="기계가 읽는 JSON 출력")
     args = ap.parse_args(argv)
     try:

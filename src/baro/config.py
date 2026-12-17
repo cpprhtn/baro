@@ -11,7 +11,7 @@ from .errors import BaroError
 PROFILES = ("gui", "service", "job")
 _PY_EXACT = re.compile(r"^3\.(\d+)\.(\d+)$")
 _ENTRY = re.compile(r"^[A-Za-z_][\w.]*(:[A-Za-z_]\w*)?$")
-_VERSION = re.compile(r"^\d+(\.\d+){1,3}$")
+_VERSION = re.compile(r"^\d{1,9}(\.\d{1,9}){1,3}$")   # 장비 쪽 $VersionPattern과 같게
 _SCRIPT = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
 SERVICE_DEFAULTS = {"restart": "always", "stop_timeout": 20, "health_url": "", "health_timeout": 60,
                     "health_status": [200, 399], "pre_start": [], "log_days": 14, "log_part_mb": 20,

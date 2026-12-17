@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     baro 장비 쪽 도구: 서명된 baro 패키지를 설치·적용·롤백한다.
@@ -16,6 +16,8 @@
         baro-apply.cmd schedule install -Root C:\apps\train -Daily 02:00
         서버 모드·예약 작업은 baro-service.ps1(같은 폴더)에 있다. 서비스가 등록된 루트에서 apply·rollback은
         서비스를 정지 → (pre_start) → 전환 → 시작 → health_url 확인, 실패하면 이전 버전으로 되돌린다(19).
+        baro-apply.cmd update install -Root C:\ProgramData\x -Channel \\nas\baro\x\all -Daily 02:00 [-Window 02:00-05:00]
+        자동 업데이트는 baro-update.ps1(같은 폴더)에 있다. `baro publish`가 쓴 서명된 채널 인덱스만 따른다.
 
     앱 루트 레이아웃:
         releases\<ver>\  버전별 번들(설치 후 수정하지 않음)
@@ -39,7 +41,7 @@
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('install', 'apply', 'rollback', 'recover', 'status', 'verify', 'trust', 'service', 'schedule')]
+    [ValidateSet('install', 'apply', 'rollback', 'recover', 'status', 'verify', 'trust', 'service', 'schedule', 'update')]
     [string]$Action,
     [Parameter(Position = 1)]
     [string]$Op,
@@ -58,11 +60,19 @@ param(
     [int]$EveryMinutes,
     [switch]$AtStartup,
     [switch]$Force,
+    [string]$Channel,            # update: 채널 폴더(baro publish 대상)
+    [string]$Window,             # update: 적용 시간대 HH:mm-HH:mm (밖이면 내려받기만)
+    [string]$ReportTo,           # update: 상태 보고를 쓸 공유 폴더
+    [switch]$SourceCredential,   # update install: 공유 접근용 읽기 전용 계정(워크그룹 NAS)
+    [switch]$AllowTrustChange,   # update install: 패키지 속 신뢰 키 변경을 무인 적용 허용
+    [switch]$AllowSchemaUp,      # update install: 데이터 스키마 상향을 무인 적용 허용
+    [switch]$UpdateMode,         # 내부용: update run이 부르는 apply(헬스체크를 빈 데이터 폴더로)
     [switch]$Json
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '0.2.3'
+$ApplyScriptPath = $PSCommandPath   # dot-source한 파일의 함수 안에서는 $PSCommandPath가 그 파일을 가리킬 수 있다
+$ScriptVersion ='0.3.0'
 if ($Json) {
     # 기계가 읽는 출력은 UTF-8로 고정(PowerShell 5.1 기본은 콘솔 코드 페이지, 예: CP949)
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -87,7 +97,7 @@ $TrustFile = Join-Path $Root 'baro\trust.json'
 $TrustEntry = 'baro-trust.json'   # 업데이트 패키지 안의 신뢰 키 변경 문서(매니페스트 밖, 자체 서명)
 $script:Trust = $null
 $LogDir = Join-Path $Root 'logs'
-$VersionPattern = '^\d+(\.\d+){1,3}$'
+$VersionPattern = '^\d{1,9}(\.\d{1,9}){1,3}$'   # 자리 수 상한: [int] 변환이 넘치지 않게
 $ModulePattern = '^[A-Za-z_][A-Za-z0-9_.]*$'
 $Reserved = @('CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
     'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9')
@@ -102,7 +112,9 @@ function Complete-Action([int]$Code, [string]$Message) {
     $Result.code = $Code
     $Result.ok = ($Code -eq 0)
     $Result.message = $Message
-    if ($Action -ne 'status') {
+    # 조회와, 할 일이 없었던 자동 업데이트 확인(몇 분마다 돈다)은 기록하지 않는다. 적용은 자식 apply가 기록한다.
+    $quiet = ($Action -eq 'status') -or ($Action -eq 'update' -and ($Op -eq 'status' -or ($Op -eq 'run' -and $Code -in 0, 30)))
+    if (-not $quiet) {
         try {
             if (-not (Test-Path -LiteralPath $LogDir)) { [void][IO.Directory]::CreateDirectory($LogDir) }
             $entry = [ordered]@{ time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"
@@ -367,8 +379,14 @@ function Invoke-Recover {
         Remove-Item -LiteralPath $PendingFile -Force
     }
     if (Test-Path -LiteralPath $Releases) {
-        Get-ChildItem -LiteralPath $Releases -Directory -Filter '*.staging' | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Recurse -Force; $acts += "스테이징 정리 $($_.Name)"
+        Get-ChildItem -LiteralPath $Releases -Directory | Where-Object { $_.Name -like '*.staging' -or $_.Name -like '*.deleting' } | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Recurse -Force; $acts += "정리 $($_.Name)" } catch { }
+        }
+    }
+    $incoming = Join-Path $Root 'baro\incoming'   # 자동 업데이트가 받다 만 파일(받은 것은 적용 창까지 둔다)
+    if (Test-Path -LiteralPath $incoming) {
+        Get-ChildItem -LiteralPath $incoming -File -Filter '*.part' | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force; $acts += "받다 만 파일 정리 $($_.Name)" } catch { }
         }
     }
     Get-ChildItem -LiteralPath $Root -File -Filter '*.tmp' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -429,6 +447,45 @@ function Test-WritableByOthers([string]$Path) {
     return $false
 }
 
+function Get-OtherAllowMask([string]$Path) {
+    # 신뢰 계정(관리자 계열·지금 실행 계정) 외 계정에 이 객체 자체에 적용되는 허용 권한(상속 전용 항목 제외)
+    $acl = Get-Acl -LiteralPath $Path
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $mask = 0
+    foreach ($a in $acl.Access) {
+        if ([string]$a.AccessControlType -ne 'Allow') { continue }
+        if (([int]$a.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+        try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$a.IdentityReference }
+        if ($TrustedWriterSids -notcontains $sid -and $sid -ne $me) { $mask = $mask -bor [int]$a.FileSystemRights }
+    }
+    $owner = try { $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { [string]$acl.Owner }
+    return @{ mask = $mask; owner_ok = ($TrustedWriterSids -contains $owner -or $owner -eq $me) }
+}
+
+function Find-RenamableAncestor([string]$Path, [switch]$SkipSelf) {
+    # -SkipSelf: 루트 자체의 권한은 보지 않는다(곧 강화할 때). 루트를 부모에서 지울 수 있는지는 본다.
+    # 루트부터 드라이브 바로 아래까지, 다른 계정이 이름을 바꾸거나 지울 수 있는 폴더(=같은 경로에 가짜 트리를 만들 수 있음).
+    # DELETE(0x10000)·DELETE_CHILD(부모, 0x40)·GENERIC_ALL, 또는 그 권한을 스스로 줄 수 있는 WRITE_DAC(0x40000)·
+    # WRITE_OWNER(0x80000), 또는 관리자 계열이 아닌 소유자(권한을 바꿀 수 있음). 없으면 $null
+    $cur = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $driveRoot = [IO.Path]::GetPathRoot($cur).TrimEnd('\')
+    $first = $true
+    while ($cur -and $cur -ne $driveRoot) {
+        $parent = [IO.Path]::GetDirectoryName($cur)
+        if (-not ($first -and $SkipSelf) -and (Test-Path -LiteralPath $cur)) {
+            $self = Get-OtherAllowMask $cur
+            if (($self.mask -band (0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000)) -or -not $self.owner_ok) { return $cur }
+        }
+        if ($parent -and (Test-Path -LiteralPath $parent)) {
+            $p = Get-OtherAllowMask $parent
+            if (($p.mask -band (0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000)) -or -not $p.owner_ok) { return $cur }
+        }
+        $cur = $parent.TrimEnd('\')
+        $first = $false
+    }
+    return $null
+}
+
 function Test-UnderUserProfile([string]$Path) {
     $profiles = [IO.Path]::GetFullPath((Join-Path $env:SystemDrive 'Users')).TrimEnd('\') + '\'
     return ($Path + '\').StartsWith($profiles, [StringComparison]::OrdinalIgnoreCase)
@@ -452,6 +509,22 @@ function Remove-OtherAces([string]$Path, [string[]]$AllowedSids) {
     }
 }
 
+function Assert-NoReparsePoints([string[]]$PrivateDirs) {
+    # icacls에 경로로 직접 넘기는 것(루트, 루트 바로 아래, 다른 계정이 쓰는 폴더 바로 아래)이 junction·심볼릭 링크면
+    # icacls가 링크 대상의 권한을 바꾼다(/T 재귀는 링크 안으로 들어가지 않지만, 인자로 준 링크는 따라간다. 실측).
+    # 권한이 풀려 있던 루트에 다른 계정이 심어 둔 링크일 수 있으므로 건너뛰지 않고 멈춘다.
+    $items = @(Get-Item -LiteralPath $Root -Force) + @(Get-ChildItem -LiteralPath $Root -Force)
+    foreach ($d in $PrivateDirs) {
+        $p = Join-Path $Root $d
+        if ((Test-Path -LiteralPath $p) -and -not ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { $items += @(Get-ChildItem -LiteralPath $p -Force) }
+    }
+    $links = @($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | ForEach-Object FullName)
+    if ($links.Count) {
+        Complete-Action 20 ("앱 루트 안에 링크(junction·심볼릭 링크)가 있어 권한을 강화하지 않았습니다: $($links -join ', '). " +
+            "권한을 강화하면 링크 대상의 권한이 바뀝니다. 링크를 지운 뒤(rmdir <경로> — 링크만 지워지고 대상은 남음) 다시 실행하세요.")
+    }
+}
+
 function Protect-AppRoot {
     # install·apply·rollback의 맨 처음(복구·current.txt 읽기보다 먼저). 권한이 이미 막혀 있으면 아무것도 하지 않는다.
     $isAdmin = Test-IsAdmin
@@ -468,7 +541,15 @@ function Protect-AppRoot {
         Add-Warning "앱 루트가 권한을 지원하지 않는 파일 시스템($fmt)에 있어 보호할 수 없습니다. 누구나 앱 파일을 바꿀 수 있습니다. NTFS 드라이브에 설치하세요."
         return
     }
+    if ($isAdmin) {
+        $anc = Find-RenamableAncestor $Root -SkipSelf
+        if ($anc) {
+            Add-Warning "다른 계정이 '$anc' 폴더의 이름을 바꾸거나 지울 수 있습니다. 그러면 같은 경로에 가짜 앱 폴더를 만들어 관리자가 실행하게 할 수 있습니다. 앱 루트를 C:\Program Files\<앱>이나 C:\ProgramData\<앱>처럼 일반 사용자가 이름을 바꿀 수 없는 곳에 두세요."
+        }
+    }
+    # 서비스 루트의 logs·run은 서비스 계정이 쓰므로 검사하지 않는다. GUI 루트는 logs·run도 관리자만 쓴다(사용자는 data만).
     $check = @($Root, $Releases, (Join-Path $Root 'baro'))
+    if (-not (Test-ServiceRoot)) { $check += @((Join-Path $Root 'logs'), (Join-Path $Root 'run')) }
     if (-not @($check | Where-Object { Test-WritableByOthers $_ }).Count) { return }
     if (Test-ServiceRoot) {
         # service install은 항상 권한을 강화한다. 그런데 다른 계정이 쓸 수 있다면 권한이 풀렸거나
@@ -480,10 +561,13 @@ function Protect-AppRoot {
         return
     }
     $existing = Test-Path -LiteralPath $CurrentFile
-    # GUI 앱은 로그인한 사용자 계정으로 돈다: 앱 파일은 읽기·실행만, data·logs·run만 수정 가능
+    # GUI 앱은 로그인한 사용자 계정으로 돈다: 앱 파일은 읽기·실행만, data만 수정 가능.
+    # logs·run은 관리자·SYSTEM이 쓰므로 사용자가 쓸 수 있으면 junction으로 그 쓰기를 다른 파일로 돌릴 수 있다 → 읽기만.
     $admins = '*S-1-5-32-544'; $system = '*S-1-5-18'; $users = '*S-1-5-32-545'
-    $private = @('data', 'logs', 'run')
+    foreach ($d in 'logs', 'run') { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
+    $private = @('data')
     foreach ($d in $private) { [void][IO.Directory]::CreateDirectory((Join-Path $Root $d)) }
+    Assert-NoReparsePoints $private
     Invoke-IcaclsChecked @($Root, '/setowner', $admins, '/T', '/C', '/Q')
     Invoke-IcaclsChecked @($Root, '/inheritance:r', '/grant:r', "${admins}:(OI)(CI)F", "${system}:(OI)(CI)F", "${users}:(OI)(CI)RX", '/Q')
     $allowed = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-32-545')
@@ -498,7 +582,7 @@ function Protect-AppRoot {
         Remove-OtherAces $p $allowed
         Get-ChildItem -LiteralPath $p -Force | ForEach-Object { Invoke-IcaclsChecked @($_.FullName, '/reset', '/T', '/C', '/Q') }
     }
-    $Result['acl'] = '앱 루트 권한 강화(관리자·SYSTEM 전체, 사용자 읽기·실행, data·logs·run만 사용자 수정)'
+    $Result['acl'] = '앱 루트 권한 강화(관리자·SYSTEM 전체, 사용자 읽기·실행, data만 사용자 수정)'
     if ($existing) { Test-StateAfterHarden }
 }
 
@@ -575,11 +659,26 @@ function Test-ReleaseIntegrity([string]$Dir) {
 
 # ---------------------------------------------------------------- 패키지
 
-function Read-ZipEntryBytes($Zip, [string]$Name) {
+function Read-EntryBounded($Entry, [long]$MaxBytes) {
+    # zip 항목을 최대 MaxBytes까지만 푼다. 헤더의 크기(Length)는 믿지 않는다(작게 적고 크게 풀리는 zip). 넘으면 $null.
+    if ($Entry.Length -gt $MaxBytes) { return $null }
+    $ms = New-Object IO.MemoryStream; $s = $Entry.Open(); $buf = New-Object byte[] 65536
+    try {
+        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) {
+            if ($ms.Length + $n -gt $MaxBytes) { return $null }
+            $ms.Write($buf, 0, $n)
+        }
+    } finally { $s.Dispose() }
+    return , $ms.ToArray()
+}
+
+function Read-ZipEntryBytes($Zip, [string]$Name, [long]$MaxBytes = 64MB) {
+    # 서명 확인 전에 메모리로 읽는 항목이라 크기 상한을 둔다(공유 폴더·USB에서 온 패키지 포함)
     $e = $Zip.GetEntry($Name)
     if (-not $e) { return $null }
-    $ms = New-Object IO.MemoryStream; $s = $e.Open(); try { $s.CopyTo($ms) } finally { $s.Dispose() }
-    return , $ms.ToArray()
+    $b = Read-EntryBounded $e $MaxBytes
+    if ($null -eq $b) { $Zip.Dispose(); Complete-Action 14 "패키지 항목이 너무 큽니다: $Name (상한 $MaxBytes 바이트)" }
+    return , $b
 }
 
 function Open-VerifiedPackage([string]$InstalledAppId) {
@@ -588,11 +687,11 @@ function Open-VerifiedPackage([string]$InstalledAppId) {
     if (-not (Test-Path -LiteralPath $Package)) { Complete-Action 2 "패키지가 없습니다: $Package" }
     $zip = [IO.Compression.ZipFile]::OpenRead([IO.Path]::GetFullPath($Package))
     $mBytes = Read-ZipEntryBytes $zip 'manifest.json'
-    $sBytes = Read-ZipEntryBytes $zip 'manifest.sig'
+    $sBytes = Read-ZipEntryBytes $zip 'manifest.sig' 64KB
     if (-not $mBytes -or -not $sBytes) { $zip.Dispose(); Complete-Action 11 '패키지에 manifest.json 또는 manifest.sig가 없습니다(서명되지 않은 패키지).' }
     $sig = [Text.Encoding]::ASCII.GetString($sBytes)
     # 패키지에 신뢰 키 변경 문서가 있으면 먼저 적용한다(새 키로 서명한 패키지를 이 한 번으로 받을 수 있게).
-    $tBytes = Read-ZipEntryBytes $zip $TrustEntry
+    $tBytes = Read-ZipEntryBytes $zip $TrustEntry 1MB
     if ($tBytes) {
         $ctxApp = $InstalledAppId
         if (-not $ctxApp) { try { $ctxApp = [string](Get-Field (ConvertFrom-JsonBytes $mBytes) 'app_id' '') } catch { } }
@@ -695,7 +794,14 @@ function Invoke-HealthCheck([string]$Dir, $Manifest) {
     $psi.RedirectStandardError = $true
     foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'PYTHON*') { $psi.EnvironmentVariables.Remove($k) } }
     $psi.EnvironmentVariables['BARO_HEALTHCHECK'] = '1'
-    $psi.EnvironmentVariables['BARO_DATA'] = (Join-Path $Root 'data')
+    # 헬스체크는 관리자(또는 SYSTEM) 권한으로 돈다. data\는 GUI 루트면 일반 사용자, 서비스 루트면 서비스 계정이
+    # 쓸 수 있으므로, 그 데이터(설정·pickle·DB 등)를 높은 권한으로 읽지 않게 항상 빈 폴더를 준다.
+    # 실제 data\를 붙인 확인은 서비스의 health_url(서비스 계정으로 실행)이 한다. 앱은 BARO_HEALTHCHECK=1이면
+    # 데이터 없이도 import·call이 되게 만든다(baro build의 import 확인도 데이터 없이 한다).
+    $hcData = Join-Path $Root 'baro\hc-data'
+    if (Test-Path -LiteralPath $hcData) { Remove-Item -LiteralPath $hcData -Recurse -Force }
+    [void][IO.Directory]::CreateDirectory($hcData)
+    $psi.EnvironmentVariables['BARO_DATA'] = $hcData
     $p = [Diagnostics.Process]::Start($psi)
     $errTask = $p.StandardError.ReadToEndAsync()
     $outTask = $p.StandardOutput.ReadToEndAsync()
@@ -750,8 +856,15 @@ function Remove-OldReleases([string[]]$Protect) {
         if ($Protect -contains $r.Version) { continue }
         $kept++
         if ($kept -le [Math]::Max(0, $Keep - $Protect.Count)) { continue }
-        try { Remove-Item -LiteralPath $r.Path -Recurse -Force }
-        catch { Add-Warning "이전 버전 $($r.Version) 폴더를 지우지 못했습니다(사용 중일 수 있음)." }
+        # 그 버전으로 앱이 떠 있으면 지우지 않는다. 바로 지우면 잠기지 않은 .py·데이터만 지워지고 DLL만 남는다.
+        $live = @(Get-AppProcesses $r.Version)
+        if ($live.Count) { Add-Warning "이전 버전 $($r.Version)이(가) 실행 중이라(PID $(($live | ForEach-Object ProcessId) -join ', ')) 지우지 않았습니다. 앱을 다시 시작하면 다음 apply 때 정리됩니다."; continue }
+        # 다른 세션·권한 때문에 프로세스가 안 보여도: 폴더 이름 바꾸기는 안의 파일이 열려 있으면 실패한다 → 먼저 이름을 바꿔 본다
+        $trash = "$($r.Path).deleting"
+        try { [IO.Directory]::Move($r.Path, $trash) }
+        catch { Add-Warning "이전 버전 $($r.Version) 폴더가 사용 중이라 지우지 않았습니다."; continue }
+        try { Remove-Item -LiteralPath $trash -Recurse -Force }
+        catch { Add-Warning "이전 버전 $($r.Version) 폴더를 다 지우지 못했습니다($trash). 다음 apply 때 다시 정리합니다." }
     }
 }
 
@@ -762,7 +875,7 @@ function Write-RootLauncher {
     if ($selfDir -ne $kit) {
         Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $kit 'baro-apply.ps1') -Force
         Copy-Item -LiteralPath $PubKeyFile -Destination (Join-Path $kit 'baro-pubkey.b64') -Force
-        foreach ($f in 'baro-apply.cmd', 'baro-service.ps1') {
+        foreach ($f in 'baro-apply.cmd', 'baro-service.ps1', 'baro-update.ps1') {
             $src = Join-Path $PSScriptRoot $f
             if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $kit $f) -Force }
         }
@@ -824,6 +937,36 @@ function Get-LaunchArgs([string]$CommandLine) {
     return ''
 }
 
+function Start-AppAsOwner([string]$Ver, $App) {
+    # cmd(launch.cmd)를 거치지 않는다: 예전 명령줄의 인자에 & | 같은 문자가 있으면 cmd가 명령으로 해석한다.
+    # 예전 프로세스도 '<python(w).exe> <옵션> -B "<app>\__baro_main__.py" <인자>'였으므로 같은 인자 문자열을
+    # CreateProcess에 그대로 넘기면 argv가 같다. 실행 파일은 그 프로세스와 같은 것(python.exe/pythonw.exe).
+    $rel = Join-Path $Releases $Ver
+    $exe = Join-Path $rel ("runtime\" + $(if ($App.exe -ieq 'python.exe') { 'python.exe' } else { 'pythonw.exe' }))
+    $argLine = (Get-PyFlags $rel) + "-B `"$(Join-Path $rel 'app\__baro_main__.py')`"" + $(if ($App.args) { ' ' + $App.args } else { '' })
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if (-not (Test-IsAdmin) -and $App.owner -ieq $me) {
+        Start-Process -FilePath $exe -ArgumentList $argLine -WorkingDirectory $Root
+        return
+    }
+    # 관리자 권한으로 실행 중이거나 다른 사용자의 앱: 그 사용자 권한(제한된 토큰)으로 한 번 실행하는 작업을 만들어 띄운다.
+    # 실행 시간 제한 없음(기본 72시간이면 앱이 끊긴다), 우선순위 보통(기본 7은 보통보다 낮음). 등록을 지워도 프로세스는 계속 돈다.
+    $name = 'restart-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $argLine -WorkingDirectory $Root
+    $principal = New-ScheduledTaskPrincipal -UserId $App.owner -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
+    try {
+        $null = Register-ScheduledTask -TaskName $name -TaskPath '\baro\' -Action $action -Principal $principal -Settings $settings -Force
+        Start-ScheduledTask -TaskPath '\baro\' -TaskName $name
+        $deadline = (Get-Date).AddSeconds(10)
+        do { Start-Sleep -Milliseconds 300 } while ((Get-ScheduledTaskInfo -TaskPath '\baro\' -TaskName $name).LastTaskResult -eq 267011 -and (Get-Date) -lt $deadline)   # 267011: 아직 실행 전
+    } catch {
+        Add-Warning "새 버전을 $($App.owner) 계정으로 띄우지 못했습니다: $($_.Exception.Message). 앱을 직접 실행하세요."
+    } finally {
+        Unregister-ScheduledTask -TaskPath '\baro\' -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
 function Restart-App([string]$NewVer) {
     # 새 버전이 아닌 버전으로 실행 중인 GUI 앱에 종료를 요청(WM_CLOSE)하고, 다 끝나면 같은 인자로 새 버전을 띄운다.
     # 강제 종료는 하지 않는다: 창이 없거나, 다른 세션이거나, 시간 안에 안 끝나면 경고만 남긴다.
@@ -843,9 +986,14 @@ function Restart-App([string]$NewVer) {
     $toStart = @()
     foreach ($m in $mains) {
         $p = Get-Process -Id $m.ProcessId -ErrorAction SilentlyContinue
-        if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero -and $p.CloseMainWindow()) {
+        # 다시 띄울 계정: 그 앱을 실행하던 사용자. 모르면 끄지 않는다(관리자 권한으로 대신 띄우지 않기 위해).
+        $owner = $null
+        try { $o = Invoke-CimMethod -InputObject $m -MethodName GetOwner -ErrorAction Stop; if ($o.ReturnValue -eq 0 -and $o.User) { $owner = "$($o.Domain)\$($o.User)" } } catch { }
+        if (-not $owner) {
+            Add-Warning "실행 중인 앱(PID $($m.ProcessId))의 실행 계정을 확인하지 못해 자동으로 끄지 않았습니다. 직접 재시작해야 새 버전이 됩니다."
+        } elseif ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero -and $p.CloseMainWindow()) {
             $info.closed++
-            $toStart += , (Get-LaunchArgs ([string]$m.CommandLine))
+            $toStart += , @{ exe = [string]$m.Name; args = (Get-LaunchArgs ([string]$m.CommandLine)); owner = $owner }
         } else {
             Add-Warning "창이 없는 프로세스(PID $($m.ProcessId))는 자동으로 끄지 않습니다. 직접 재시작해야 새 버전이 됩니다."
         }
@@ -861,12 +1009,7 @@ function Restart-App([string]$NewVer) {
         Add-Warning "종료 요청 후 $RestartTimeoutSec 초 안에 끝나지 않아 새 버전을 띄우지 않았습니다(PID $($alive -join ', ')). 앱을 닫으면 다음 실행부터 새 버전입니다."
         return '재시작하지 않음(종료 대기 시간 초과).'
     }
-    $launch = Join-Path $Root 'launch.cmd'
-    foreach ($a in $toStart) {
-        $sp = @{ FilePath = $launch; WorkingDirectory = $Root; WindowStyle = 'Hidden' }
-        if ($a) { $sp.ArgumentList = $a }
-        Start-Process @sp
-    }
+    foreach ($a in $toStart) { Start-AppAsOwner $NewVer $a }
     $deadline = (Get-Date).AddSeconds(20)
     do {
         $new = @(Get-AppProcesses $NewVer)
@@ -937,7 +1080,7 @@ function Invoke-Apply {
         $tail = Invoke-ServiceSwitch $cur $pkg.Version $true ($pkg.Schema -gt $curSchema)
     } else {
         Switch-Current $cur $pkg.Version
-        Write-RootScripts
+        Write-RootLauncher   # 루트의 cmd와 키트 사본을 이번에 실행한 키트로
         $tail = '실행 중인 앱은 재시작해야 새 버전으로 바뀝니다(-Restart로 자동 재시작).'
         if (Test-ServiceRoot) { $tail = '-NoRestart: 서비스는 이전 버전으로 계속 돕니다. service stop/start로 바꾸세요.' }
         elseif ($Restart) { $tail = Restart-App $pkg.Version }   # 이전 버전 폴더 정리 전에(실행 중이면 지워지지 않으므로)
@@ -977,11 +1120,13 @@ function Invoke-Rollback {
         $tail = Invoke-ServiceSwitch $cur $target.Version $false $false
     } else {
         Switch-Current $cur $target.Version
-        Write-RootScripts
+        Write-RootLauncher
         $tail = '실행 중인 앱은 재시작해야 바뀝니다(-Restart로 자동 재시작).'
         if (Test-ServiceRoot) { $tail = '-NoRestart: 서비스는 이전 버전으로 계속 돕니다.' }
         elseif ($Restart) { $tail = Restart-App $target.Version }
     }
+    # 자동 업데이트가 켜져 있으면, 되돌린 버전을 다음 확인 때 다시 올리지 않게 보류한다
+    if (Get-Command Add-UpdateHold -ErrorAction SilentlyContinue) { $tail += (Add-UpdateHold $cur) }
     $lock.Dispose()
     Complete-Action 0 "롤백 완료: $cur → $($target.Version). $tail"
 }
@@ -1055,10 +1200,14 @@ function Invoke-Verify {
 
 $ServiceScript = Join-Path $PSScriptRoot 'baro-service.ps1'
 if (Test-Path -LiteralPath $ServiceScript) { . $ServiceScript }
-elseif ($Action -in 'service', 'schedule') { Complete-Action 2 "baro-service.ps1이 키트에 없습니다: $ServiceScript (baro apply-kit으로 키트를 다시 만드세요)" }
+elseif ($Action -in 'service', 'schedule', 'update') { Complete-Action 2 "baro-service.ps1이 키트에 없습니다: $ServiceScript (baro apply-kit으로 키트를 다시 만드세요)" }
+$UpdateScript = Join-Path $PSScriptRoot 'baro-update.ps1'
+if (Test-Path -LiteralPath $UpdateScript) { . $UpdateScript }
+elseif ($Action -eq 'update') { Complete-Action 2 "baro-update.ps1이 키트에 없습니다: $UpdateScript (baro apply-kit으로 키트를 다시 만드세요)" }
 
 try {
     if ($Action -in 'install', 'apply', 'rollback', 'trust', 'service', 'schedule') { Test-KitWritable }
+    if ($Action -eq 'update' -and $Op -eq 'install') { Test-KitWritable }
     switch ($Action) {
         'install' { Invoke-Install }
         'apply' { Invoke-Apply }
@@ -1069,6 +1218,7 @@ try {
         'trust' { Invoke-TrustAction }
         'service' { Invoke-ServiceAction }
         'schedule' { Invoke-ScheduleAction }
+        'update' { Invoke-UpdateAction }
     }
 } catch {
     Complete-Action 20 "입출력 오류: $($_.Exception.GetType().Name): $($_.Exception.Message)"
