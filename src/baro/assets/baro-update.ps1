@@ -185,7 +185,7 @@ function Invoke-UpdateRun {
     if ($st['paused']) { return @{ code = 0; message = '자동 업데이트가 일시 정지돼 있습니다(update resume).' } }
     foreach ($p in @($Root, $Releases, (Join-Path $Root 'baro'))) {
         $w = @(Get-OtherWriters $p)
-        if ($w.Count) { return @{ code = 17; message = "앱 루트를 다른 계정이 수정할 수 있어 자동 업데이트를 하지 않았습니다($p: $($w -join ', ')). 관리자 PowerShell에서 apply나 update install을 다시 실행해 권한을 강화하세요." } }
+        if ($w.Count) { return @{ code = 17; message = "앱 루트를 다른 계정이 수정할 수 있어 자동 업데이트를 하지 않았습니다(${p}: $($w -join ', ')). 관리자 PowerShell에서 apply나 update install을 다시 실행해 권한을 강화하세요." } }
     }
     $cur = Read-Current
     if (-not $cur) { return @{ code = 17; message = '설치되지 않은 앱 루트입니다.' } }
