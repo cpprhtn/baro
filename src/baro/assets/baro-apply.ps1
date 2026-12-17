@@ -426,26 +426,29 @@ function Test-IsAdmin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Test-WritableByOthers([string]$Path) {
-    # 관리자 계열·지금 실행 계정 외의 계정(Users, Authenticated Users, 개별 사용자 등)에 쓰기 계열 허용 항목이 있는가.
-    # 하위에만 상속되는 항목도 센다(그 폴더 아래 파일을 바꿀 수 있으므로).
-    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+function Get-OtherWriters([string]$Path) {
+    # 관리자 계열·지금 실행 계정 외의 계정(Users, Authenticated Users, 개별 사용자 등) 중 쓰기 계열 허용 항목이 있는 것(이름).
+    # 하위에만 상속되는 항목도 센다(그 폴더 아래 파일을 바꿀 수 있으므로). 없으면 빈 배열.
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     # FAT·exFAT(USB 등)처럼 권한이 없는 파일 시스템은 누구나 쓸 수 있다. 조회가 실패해도 작업을 멈추지 않고 '쓰기 가능'으로 본다.
     try {
         $fmt = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)))).DriveFormat
-        if ($fmt -and $fmt -notmatch '^(NTFS|ReFS)$') { return $true }
+        if ($fmt -and $fmt -notmatch '^(NTFS|ReFS)$') { return @("(모든 사용자: $fmt)") }
     } catch { }   # UNC 경로 등은 아래 ACL 조회로
-    try { $acl = Get-Acl -LiteralPath $Path } catch { return $true }
-    if (-not $acl -or -not $acl.Access) { return $true }
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return @("(권한 조회 실패: $($_.Exception.Message))") }
+    if (-not $acl -or -not $acl.Access) { return @('(권한 목록 없음)') }
+    $out = @()
     foreach ($a in $acl.Access) {
         if ([string]$a.AccessControlType -ne 'Allow') { continue }
         if (-not ([int]$a.FileSystemRights -band $WriteRights)) { continue }
         try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$a.IdentityReference }
-        if ($TrustedWriterSids -notcontains $sid -and $sid -ne $me) { return $true }
+        if ($TrustedWriterSids -notcontains $sid -and $sid -ne $me) { $out += "$($a.IdentityReference)($($a.FileSystemRights))" }
     }
-    return $false
+    return @($out | Sort-Object -Unique)
 }
+
+function Test-WritableByOthers([string]$Path) { return [bool]@(Get-OtherWriters $Path).Count }
 
 function Get-OtherAllowMask([string]$Path) {
     # 신뢰 계정(관리자 계열·지금 실행 계정) 외 계정에 이 객체 자체에 적용되는 허용 권한(상속 전용 항목 제외)
