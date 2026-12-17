@@ -269,3 +269,12 @@ def test_fleet_pubkey_and_sanitize(env):
     assert fleet(env.reports, channel=env.chan, pubkeys=[Path(env.keys["public_pem"])])["rows"][0]["channel_version"] == "1.1.0"
     other = signing.keygen(env.tmp / "fk")
     assert fleet(env.reports, channel=env.chan, pubkeys=[Path(other["public_pem"])])["rows"][0]["channel_version"] is None
+
+
+def test_owner_rights_ace_is_the_owner(env):
+    # OWNER RIGHTS(S-1-3-4) 항목은 소유자에게 주는 권한이다. 소유자가 실행 계정이면 '다른 계정이 쓸 수 있음'이 아니다
+    # (Python 3.13+의 Windows 임시 폴더, CI 러너에서 실측).
+    subprocess.run(["icacls", str(env.root), "/grant", "*S-1-3-4:(OI)(CI)F", "/Q"], check=True, capture_output=True)
+    publish(env.pkg("1.1.0"), env.chan, env.key, seq=100)
+    rc, j = env.run()
+    assert rc == 0 and env.current() == "1.1.0", j

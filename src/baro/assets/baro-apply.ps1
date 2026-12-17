@@ -439,10 +439,17 @@ function Get-OtherWriters([string]$Path) {
     try { $acl = Get-Acl -LiteralPath $Path } catch { return @("(권한 조회 실패: $($_.Exception.Message))") }
     if (-not $acl -or -not $acl.Access) { return @('(권한 목록 없음)') }
     $out = @()
+    # 소유자는 권한 목록을 바꿀 수 있다(WRITE_DAC) → 신뢰 계정이 아닌 소유자는 쓰기 가능으로 본다.
+    # OWNER RIGHTS(S-1-3-4) 항목은 그 소유자에게 주는 권한이므로 소유자로 바꿔 판단한다
+    # (Python 3.13+가 Windows에서 만드는 임시 폴더 등에 붙는다).
+    $owner = try { $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { '' }
+    $ownerTrusted = ($TrustedWriterSids -contains $owner) -or ($owner -eq $me)
+    if ($owner -and -not $ownerTrusted) { $out += "$($acl.Owner)(소유자)" }
     foreach ($a in $acl.Access) {
         if ([string]$a.AccessControlType -ne 'Allow') { continue }
         if (-not ([int]$a.FileSystemRights -band $WriteRights)) { continue }
         try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$a.IdentityReference }
+        if ($sid -eq 'S-1-3-4' -and $ownerTrusted) { continue }
         if ($TrustedWriterSids -notcontains $sid -and $sid -ne $me) { $out += "$($a.IdentityReference)($($a.FileSystemRights))" }
     }
     return @($out | Sort-Object -Unique)
@@ -454,15 +461,17 @@ function Get-OtherAllowMask([string]$Path) {
     # 신뢰 계정(관리자 계열·지금 실행 계정) 외 계정에 이 객체 자체에 적용되는 허용 권한(상속 전용 항목 제외)
     $acl = Get-Acl -LiteralPath $Path
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $owner = try { $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { [string]$acl.Owner }
+    $ownerOk = ($TrustedWriterSids -contains $owner -or $owner -eq $me)
     $mask = 0
     foreach ($a in $acl.Access) {
         if ([string]$a.AccessControlType -ne 'Allow') { continue }
         if (([int]$a.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
         try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$a.IdentityReference }
+        if ($sid -eq 'S-1-3-4' -and $ownerOk) { continue }   # OWNER RIGHTS = 소유자(신뢰 계정이면 문제 없음)
         if ($TrustedWriterSids -notcontains $sid -and $sid -ne $me) { $mask = $mask -bor [int]$a.FileSystemRights }
     }
-    $owner = try { $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { [string]$acl.Owner }
-    return @{ mask = $mask; owner_ok = ($TrustedWriterSids -contains $owner -or $owner -eq $me) }
+    return @{ mask = $mask; owner_ok = $ownerOk }
 }
 
 function Find-RenamableAncestor([string]$Path, [switch]$SkipSelf) {
