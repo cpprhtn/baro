@@ -10,6 +10,8 @@ def esc(s: str) -> str:
     return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+# 러너(영어 Windows)는 파이프 출력이 cp1252라 한글 실패 메시지에서 죽는다 → UTF-8로(Actions 로그는 UTF-8로 읽음)
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 root = ET.parse(sys.argv[1]).getroot()
 n = 0
 for case in root.iter("testcase"):
